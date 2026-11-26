@@ -1,0 +1,1149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AlphaHive — Interactive Graph &amp; Game Visualizer</title>
+  <style>
+    :root {
+      --bg-light: #f4f5f7;
+      --bg-dark: #0f131a;
+      --surface-light: #ffffff;
+      --surface-dark: #171c26;
+      --surface-alt-light: #eef1f5;
+      --surface-alt-dark: #202736;
+      --border-light: #d7dce4;
+      --border-dark: #2c3548;
+      --text-light: #18202c;
+      --text-dark: #e8edf5;
+      --muted-light: #5a6578;
+      --muted-dark: #93a0b8;
+      --accent-light: #2563eb;
+      --accent-dark: #60a5fa;
+      --legal-light: #16a34a;
+      --legal-dark: #4ade80;
+      --pinned-light: #d97706;
+      --pinned-dark: #fbbf24;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --legal: var(--legal-light);
+      --pinned: var(--pinned-light);
+
+      @media (prefers-color-scheme: dark) {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --legal: var(--legal-dark);
+        --pinned: var(--pinned-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --legal: light-dark(var(--legal-light), var(--legal-dark));
+        --pinned: light-dark(var(--pinned-light), var(--pinned-dark));
+      }
+
+      color-scheme: light dark;
+      accent-color: var(--accent);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100dvh;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      overflow: hidden;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.7rem 1.1rem;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.05rem;
+    }
+
+    .status-pill {
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }
+
+    .status-pill.alert {
+      border-color: var(--pinned);
+      color: var(--pinned);
+    }
+
+    .status-pill.win {
+      border-color: var(--legal);
+      color: var(--legal);
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    button, select, input[type="number"] {
+      font: inherit;
+      font-size: 0.85rem;
+      color: var(--text);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.36rem 0.7rem;
+    }
+
+    button {
+      cursor: pointer;
+      font-weight: 500;
+    }
+
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: transparent;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: 290px 1fr 290px;
+      min-height: 0;
+    }
+
+    @media (max-width: 980px) {
+      main {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto 55dvh auto;
+        overflow-y: auto;
+      }
+      body {
+        overflow: auto;
+        height: auto;
+      }
+    }
+
+    aside {
+      background: var(--surface);
+      padding: 0.9rem;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    aside.left {
+      border-right: 1px solid var(--border);
+    }
+
+    aside.right {
+      border-left: 1px solid var(--border);
+    }
+
+    .panel {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem;
+    }
+
+    .panel h2 {
+      margin: 0 0 0.55rem 0;
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+
+    .hand-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 0.45rem;
+    }
+
+    .piece-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.45rem 0.55rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.82rem;
+    }
+
+    .piece-btn.selected {
+      border-color: var(--legal);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--legal) 30%, transparent);
+    }
+
+    .piece-dot {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 1.45rem;
+      height: 1.45rem;
+      border-radius: 50%;
+      font-weight: 700;
+      font-size: 0.75rem;
+      color: #fff;
+      margin-right: 0.35rem;
+    }
+
+    .board-stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      min-height: 0;
+      background: radial-gradient(circle at center, var(--surface-alt) 0%, var(--bg) 80%);
+    }
+
+    svg#board {
+      width: 100%;
+      height: 100%;
+      user-select: none;
+    }
+
+    .hex-group {
+      cursor: pointer;
+    }
+
+    .hex-poly {
+      transition: transform 0.1s ease, stroke 0.12s ease;
+    }
+
+    .eval-bar {
+      height: 10px;
+      border-radius: 999px;
+      background: #1f2430;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      margin-top: 0.35rem;
+    }
+
+    .eval-fill {
+      height: 100%;
+      background: #f5efe0;
+      transition: width 0.2s ease;
+    }
+
+    .eval-chart-wrap {
+      margin-top: 0.6rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.35rem 0.4rem 0.25rem;
+    }
+
+    svg#eval-chart {
+      width: 100%;
+      height: 86px;
+      display: block;
+    }
+
+    .eval-legend {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 0.25rem;
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .legend-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+
+    .meta-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.82rem;
+      padding: 0.2rem 0;
+    }
+
+    .meta-row span:first-child {
+      color: var(--muted);
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+    }
+
+    .toggles {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      font-size: 0.84rem;
+    }
+
+    .toggles label {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      cursor: pointer;
+    }
+
+    .mcts-row {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 0.5rem;
+      font-size: 0.78rem;
+      padding: 0.25rem 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .mcts-row:last-child {
+      border-bottom: none;
+    }
+
+    .hint-bar {
+      position: absolute;
+      bottom: 0.75rem;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.35rem 0.9rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+      pointer-events: none;
+      box-shadow: 0 4px 16px rgb(0 0 0 / 0.12);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>&#x2B21; AlphaHive</span>
+      <span id="turn-pill" class="status-pill">Loading...</span>
+      <span id="queen-pill" class="status-pill alert" hidden>Must Place Queen!</span>
+    </div>
+    <div class="toolbar">
+      <select id="agent-select" aria-label="AI Agent">
+        <option id="opt-alphazero" value="alphazero" hidden>AlphaZero (GNN)</option>
+        <option value="mcts" selected>MCTS (Heuristic)</option>
+        <option value="heuristic">Heuristic (1-ply)</option>
+        <option value="random">Random</option>
+      </select>
+      <label class="mono" title="MCTS simulations per move">
+        sims:
+        <input id="sims-input" type="number" min="10" max="500" step="10" value="60" style="width: 68px">
+      </label>
+      <button id="ai-move-btn" class="primary">AI Move</button>
+      <button id="autoplay-btn">Auto-Play</button>
+      <button id="reload-model-btn" hidden title="Hot-reload latest checkpoint weights from disk">Reload Model</button>
+      <button id="pass-btn" hidden>Pass Turn</button>
+      <button id="undo-btn">Undo</button>
+      <select id="expansions-select" aria-label="Expansions" title="Hive Expansions (applies on Reset)">
+        <option value="base">Base Hive</option>
+        <option value="mlp">Hive MLP (+M,L,P)</option>
+        <option value="ml">Hive ML (+M,L)</option>
+      </select>
+      <button id="reset-btn">Reset</button>
+    </div>
+  </header>
+
+  <main>
+    <aside class="left">
+      <div class="panel">
+        <h2>White Hand</h2>
+        <div id="white-hand" class="hand-grid"></div>
+      </div>
+      <div class="panel">
+        <h2>Black Hand</h2>
+        <div id="black-hand" class="hand-grid"></div>
+      </div>
+      <div class="panel">
+        <h2>Overlays</h2>
+        <div class="toggles">
+          <label><input id="toggle-boundary" type="checkbox" checked> 1-Ring Boundary Nodes</label>
+          <label><input id="toggle-edges" type="checkbox"> 6-Directional Graph Edges</label>
+          <label><input id="toggle-pinned" type="checkbox" checked> Highlight Pinned (One Hive)</label>
+          <label><input id="toggle-coords" type="checkbox"> Axial Coords (q, r)</label>
+        </div>
+      </div>
+    </aside>
+
+    <section class="board-stage">
+      <svg id="board" viewBox="-260 -220 520 440" role="img" aria-label="Hive Hex Board"></svg>
+      <div id="hint-bar" class="hint-bar">Click a piece in hand to place, or click a friendly tile to move.</div>
+    </section>
+
+    <aside class="right">
+      <div class="panel">
+        <h2>Game State</h2>
+        <div class="meta-row"><span>Ply</span><span id="meta-ply" class="mono">0</span></div>
+        <div class="meta-row"><span>Result</span><span id="meta-result" class="mono">IN_PROGRESS</span></div>
+        <div class="meta-row"><span>Occupied / Boundary</span><span id="meta-nodes" class="mono">0 / 1</span></div>
+        <div class="meta-row"><span>Legal Actions</span><span id="meta-legal" class="mono">0</span></div>
+        <div class="meta-row"><span>Zobrist</span><span id="meta-zobrist" class="mono">-</span></div>
+        <div class="meta-row"><span>Last Action</span><span id="meta-last" class="mono">-</span></div>
+      </div>
+
+      <div class="panel">
+        <h2>Eval (White)</h2>
+        <div class="meta-row"><span>Heuristic</span><span id="meta-eval" class="mono">0.00</span></div>
+        <div id="meta-gnn-row" class="meta-row" hidden><span>AlphaZero GNN</span><span id="meta-gnn-eval" class="mono">0.00</span></div>
+        <div class="eval-bar"><div id="eval-fill" class="eval-fill" style="width: 50%"></div></div>
+        <div class="eval-chart-wrap">
+          <svg id="eval-chart" viewBox="0 0 240 86" role="img" aria-label="Evaluation over plies"></svg>
+          <div class="eval-legend">
+            <span>
+              <span class="legend-dot" style="background: var(--accent)"></span>Heur
+              <span id="legend-gnn" hidden style="margin-left: 8px">
+                <span class="legend-dot" style="background: #f59e0b"></span>GNN
+              </span>
+            </span>
+            <span id="eval-chart-range" class="mono">Ply 0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Hovered Hex Inspector</h2>
+        <div id="inspector" class="mono" style="color: var(--muted); line-height: 1.5">
+          Hover over any hex to inspect its stack, coordinates, and One-Hive pinning status.
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Last MCTS Top Moves</h2>
+        <div id="mcts-panel" class="mono" style="color: var(--muted)">
+          Run an MCTS AI Move to inspect visit distribution &amp; Q-values.
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const PIECE_COLORS = {
+      QUEEN: "#d97706",
+      ANT: "#0284c7",
+      GRASSHOPPER: "#16a34a",
+      SPIDER: "#9a3412",
+      BEETLE: "#7c3aed",
+      MOSQUITO: "#64748b",
+      LADYBUG: "#dc2626",
+      PILLBUG: "#0d9488",
+    };
+
+    const PIECE_NAMES = {
+      QUEEN: "Queen",
+      SPIDER: "Spider",
+      BEETLE: "Beetle",
+      GRASSHOPPER: "Hopper",
+      ANT: "Ant",
+      MOSQUITO: "Mosquito",
+      LADYBUG: "Ladybug",
+      PILLBUG: "Pillbug",
+    };
+
+    const HEX_R = 40;
+    const SQRT3 = Math.sqrt(3);
+
+    let state = null;
+    let selectedHandPiece = null; // e.g. "QUEEN"
+    let selectedSourceKey = null; // e.g. "0,0"
+    let autoPlayTimer = null;
+    let busy = false;
+
+    const svg = document.getElementById("board");
+    const hintBar = document.getElementById("hint-bar");
+
+    function coordKey(c) {
+      return `${c[0]},${c[1]}`;
+    }
+
+    function axialToPixel(q, r) {
+      return {
+        x: HEX_R * SQRT3 * (q + r / 2),
+        y: HEX_R * 1.5 * r,
+      };
+    }
+
+    function hexPoints(cx, cy, radius) {
+      const pts = [];
+      for (let i = 0; i < 6; i++) {
+        const angle = (Math.PI / 180) * (60 * i - 30);
+        pts.push(`${(cx + radius * Math.cos(angle)).toFixed(2)},${(cy + radius * Math.sin(angle)).toFixed(2)}`);
+      }
+      return pts.join(" ");
+    }
+
+    function svgEl(tag, attrs = {}) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, String(v));
+      }
+      return el;
+    }
+
+    async function api(path, method = "GET", body = null) {
+      const opts = { method, headers: {} };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Request failed");
+      }
+      return data;
+    }
+
+    function legalTargetsForSelection() {
+      const map = new Map();
+      if (!state) return map;
+      for (const act of state.legal_actions) {
+        if (selectedHandPiece && act.action_type === "PLACE" && act.piece_type === selectedHandPiece) {
+          map.set(coordKey(act.target), act);
+        } else if (selectedSourceKey && act.action_type === "MOVE" && coordKey(act.source) === selectedSourceKey) {
+          map.set(coordKey(act.target), act);
+        }
+      }
+      return map;
+    }
+
+    function movableSources() {
+      const set = new Set();
+      if (!state) return set;
+      for (const act of state.legal_actions) {
+        if (act.action_type === "MOVE") {
+          set.add(coordKey(act.source));
+        }
+      }
+      return set;
+    }
+
+    function placeablePieceTypes() {
+      const set = new Set();
+      if (!state) return set;
+      for (const act of state.legal_actions) {
+        if (act.action_type === "PLACE") {
+          set.add(act.piece_type);
+        }
+      }
+      return set;
+    }
+
+    async function applyAction(action) {
+      if (busy) return;
+      busy = true;
+      try {
+        state = await api("/api/action", "POST", action);
+        selectedHandPiece = null;
+        selectedSourceKey = null;
+        render();
+      } catch (err) {
+        hintBar.textContent = `Error: ${err.message}`;
+      } finally {
+        busy = false;
+      }
+    }
+
+    function renderHands() {
+      const placeable = placeablePieceTypes();
+      for (const color of ["WHITE", "BLACK"]) {
+        const container = document.getElementById(color === "WHITE" ? "white-hand" : "black-hand");
+        container.innerHTML = "";
+        const hand = state.hands[color];
+        const isActive = !state.is_terminal && state.current_player === color;
+
+        for (const [pt, info] of Object.entries(hand)) {
+          const btn = document.createElement("button");
+          btn.className = "piece-btn";
+          const canSelect = isActive && info.count > 0 && placeable.has(pt);
+          btn.disabled = !canSelect;
+          if (isActive && selectedHandPiece === pt) {
+            btn.classList.add("selected");
+          }
+
+          const left = document.createElement("span");
+          left.style.display = "inline-flex";
+          left.style.alignItems = "center";
+
+          const dot = document.createElement("span");
+          dot.className = "piece-dot";
+          dot.style.background = PIECE_COLORS[pt] || "#666";
+          dot.textContent = info.symbol;
+          left.appendChild(dot);
+          left.appendChild(document.createTextNode(PIECE_NAMES[pt] || pt));
+
+          const cnt = document.createElement("span");
+          cnt.className = "mono";
+          cnt.textContent = `×${info.count}`;
+
+          btn.appendChild(left);
+          btn.appendChild(cnt);
+
+          btn.addEventListener("click", () => {
+            selectedSourceKey = null;
+            selectedHandPiece = selectedHandPiece === pt ? null : pt;
+            render();
+          });
+
+          container.appendChild(btn);
+        }
+      }
+    }
+
+    function renderBoard() {
+      svg.innerHTML = "";
+      const showBoundary = document.getElementById("toggle-boundary").checked;
+      const showEdges = document.getElementById("toggle-edges").checked;
+      const showPinned = document.getElementById("toggle-pinned").checked;
+      const showCoords = document.getElementById("toggle-coords").checked;
+
+      const targets = legalTargetsForSelection();
+      const movables = movableSources();
+      const nodeByKey = new Map(state.nodes.map((n) => [coordKey(n.coord), n]));
+
+      const visibleNodes = state.nodes.filter((n) => {
+        if (n.is_occupied) return true;
+        if (targets.has(coordKey(n.coord))) return true;
+        return showBoundary;
+      });
+
+      // Compute dynamic viewBox to auto-center & zoom smoothly
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const n of visibleNodes) {
+        const { x, y } = axialToPixel(n.coord[0], n.coord[1]);
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+      if (!isFinite(minX)) {
+        minX = maxX = minY = maxY = 0;
+      }
+      const pad = HEX_R * 2.6;
+      const w = Math.max(420, (maxX - minX) + pad * 2);
+      const h = Math.max(340, (maxY - minY) + pad * 2);
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      svg.setAttribute("viewBox", `${(cx - w / 2).toFixed(1)} ${(cy - h / 2).toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)}`);
+
+      // Optional 6-directional graph edges layer
+      if (showEdges) {
+        const edgeLayer = svgEl("g", { opacity: "0.45" });
+        const drawn = new Set();
+        for (const n of visibleNodes) {
+          const k1 = coordKey(n.coord);
+          const p1 = axialToPixel(n.coord[0], n.coord[1]);
+          for (const nb of n.neighbors) {
+            if (!nb) continue;
+            const k2 = coordKey(nb);
+            if (!nodeByKey.has(k2)) continue;
+            const pairKey = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+            if (drawn.has(pairKey)) continue;
+            drawn.add(pairKey);
+            const p2 = axialToPixel(nb[0], nb[1]);
+            const bothOcc = n.is_occupied && nodeByKey.get(k2).is_occupied;
+            edgeLayer.appendChild(svgEl("line", {
+              x1: p1.x.toFixed(1),
+              y1: p1.y.toFixed(1),
+              x2: p2.x.toFixed(1),
+              y2: p2.y.toFixed(1),
+              stroke: bothOcc ? "#60a5fa" : "#64748b",
+              "stroke-width": bothOcc ? "2.5" : "1.2",
+              "stroke-dasharray": bothOcc ? "" : "3 3",
+            }));
+          }
+        }
+        svg.appendChild(edgeLayer);
+      }
+
+      // Draw empty boundary nodes first, then occupied stacks on top
+      const ordered = [...visibleNodes].sort((a, b) => Number(a.is_occupied) - Number(b.is_occupied));
+      for (const n of ordered) {
+        const key = coordKey(n.coord);
+        const { x, y } = axialToPixel(n.coord[0], n.coord[1]);
+        const targetAction = targets.get(key);
+        const isSelectedSrc = selectedSourceKey === key;
+        const isMovable = movables.has(key);
+
+        const g = svgEl("g", { class: "hex-group" });
+
+        if (!n.is_occupied) {
+          g.appendChild(svgEl("polygon", {
+            class: "hex-poly",
+            points: hexPoints(x, y, HEX_R - 3),
+            fill: targetAction ? "rgba(34, 197, 94, 0.22)" : "transparent",
+            stroke: targetAction ? "#22c55e" : "rgba(148, 163, 184, 0.35)",
+            "stroke-width": targetAction ? "2.8" : "1.2",
+            "stroke-dasharray": targetAction ? "" : "4 4",
+          }));
+
+          if (targetAction) {
+            g.appendChild(svgEl("circle", {
+              cx: x, cy: y, r: 5, fill: "#22c55e",
+            }));
+          }
+        } else {
+          const top = n.stack[n.stack.length - 1];
+          const isWhite = top.color === "WHITE";
+          const tileFill = isWhite ? "#f7f2e4" : "#1f2430";
+          let strokeColor = isWhite ? "#b5ab94" : "#3f495e";
+          let strokeWidth = 2.2;
+
+          if (targetAction) {
+            strokeColor = "#22c55e";
+            strokeWidth = 3.5;
+          } else if (isSelectedSrc) {
+            strokeColor = "#3b82f6";
+            strokeWidth = 3.5;
+          } else if (showPinned && n.is_pinned) {
+            strokeColor = "#f59e0b";
+            strokeWidth = 2.8;
+          }
+
+          // Subtle shadow layers for stacked tiles
+          for (let lvl = 0; lvl < Math.min(n.height - 1, 3); lvl++) {
+            const offset = (Math.min(n.height - 1, 3) - lvl) * 3.5;
+            g.appendChild(svgEl("polygon", {
+              points: hexPoints(x, y + offset, HEX_R - 2.5),
+              fill: "#0f172a",
+              opacity: "0.35",
+            }));
+          }
+
+          const liftY = n.height > 1 ? -Math.min(n.height - 1, 3) * 2.5 : 0;
+          g.appendChild(svgEl("polygon", {
+            class: "hex-poly",
+            points: hexPoints(x, y + liftY, HEX_R - 2.5),
+            fill: tileFill,
+            stroke: strokeColor,
+            "stroke-width": strokeWidth,
+          }));
+
+          // Inner colored bug badge
+          const badgeColor = PIECE_COLORS[top.piece_type] || "#64748b";
+          g.appendChild(svgEl("circle", {
+            cx: x,
+            cy: y + liftY - 2,
+            r: 16,
+            fill: badgeColor,
+          }));
+
+          const sym = svgEl("text", {
+            x,
+            y: y + liftY + 4,
+            "text-anchor": "middle",
+            fill: "#ffffff",
+            "font-size": "16",
+            "font-weight": "700",
+          });
+          sym.textContent = top.symbol;
+          g.appendChild(sym);
+
+          // Compact label underneath badge
+          const lbl = svgEl("text", {
+            x,
+            y: y + liftY + 25,
+            "text-anchor": "middle",
+            fill: isWhite ? "#475569" : "#cbd5e1",
+            "font-size": "9.5",
+            "font-weight": "600",
+          });
+          lbl.textContent = top.label;
+          g.appendChild(lbl);
+
+          // Stack height pill
+          if (n.height > 1) {
+            g.appendChild(svgEl("circle", {
+              cx: x + 20, cy: y + liftY - 18, r: 9.5, fill: "#7c3aed", stroke: "#fff", "stroke-width": "1.2",
+            }));
+            const st = svgEl("text", {
+              x: x + 20, y: y + liftY - 14.5, "text-anchor": "middle",
+              fill: "#fff", "font-size": "10", "font-weight": "700",
+            });
+            st.textContent = `×${n.height}`;
+            g.appendChild(st);
+          }
+
+          // Subtle movable dot
+          if (isMovable && !isSelectedSrc && !targetAction) {
+            g.appendChild(svgEl("circle", {
+              cx: x - 20, cy: y + liftY - 18, r: 4, fill: "#3b82f6",
+            }));
+          }
+        }
+
+        if (showCoords) {
+          const ct = svgEl("text", {
+            x,
+            y: y + (n.is_occupied ? -23 : 4),
+            "text-anchor": "middle",
+            fill: "#94a3b8",
+            "font-size": "9",
+          });
+          ct.textContent = `${n.coord[0]},${n.coord[1]}`;
+          g.appendChild(ct);
+        }
+
+        g.addEventListener("mouseenter", () => renderInspector(n));
+        g.addEventListener("click", () => {
+          if (targetAction) {
+            applyAction(targetAction);
+            return;
+          }
+          if (n.is_occupied && isMovable) {
+            selectedHandPiece = null;
+            selectedSourceKey = selectedSourceKey === key ? null : key;
+            render();
+          } else {
+            selectedHandPiece = null;
+            selectedSourceKey = null;
+            render();
+          }
+        });
+
+        svg.appendChild(g);
+      }
+    }
+
+    function renderInspector(node) {
+      const box = document.getElementById("inspector");
+      const stackText = node.stack.length
+        ? node.stack.map((p, idx) => `L${idx}: ${p.label} (${p.color} ${p.piece_type})`).join("<br>")
+        : "(empty boundary hex)";
+      box.innerHTML = `
+        <div><strong>Coord:</strong> (${node.coord[0]}, ${node.coord[1]})</div>
+        <div><strong>Height:</strong> ${node.height}</div>
+        <div><strong>Pinned (One Hive):</strong> ${node.is_pinned ? "YES" : "No"}</div>
+        <div><strong>Stunned (Pillbug):</strong> ${node.is_stunned ? "YES" : "No"}</div>
+        <div style="margin-top:0.3rem"><strong>Stack:</strong><br>${stackText}</div>
+      `;
+    }
+
+    function renderMeta() {
+      const turnPill = document.getElementById("turn-pill");
+      const queenPill = document.getElementById("queen-pill");
+      const passBtn = document.getElementById("pass-btn");
+
+      if (state.is_terminal) {
+        turnPill.textContent = `Game Over: ${state.result}`;
+        turnPill.className = "status-pill win";
+        queenPill.hidden = true;
+      } else {
+        turnPill.textContent = `${state.current_player} to move (Ply ${state.ply})`;
+        turnPill.className = "status-pill";
+        queenPill.hidden = !state.must_place_queen;
+      }
+
+      const onlyPass = state.legal_actions.length === 1 && state.legal_actions[0].action_type === "PASS";
+      passBtn.hidden = !onlyPass;
+
+      const azOpt = document.getElementById("opt-alphazero");
+      const reloadBtn = document.getElementById("reload-model-btn");
+      if (state.has_alphazero) {
+        azOpt.hidden = false;
+        azOpt.textContent = `AlphaZero (${state.checkpoint_label || "GNN"})`;
+      } else {
+        azOpt.hidden = true;
+      }
+      reloadBtn.hidden = !state.can_reload_checkpoint;
+
+      const expSel = document.getElementById("expansions-select");
+      if (state.expansions && [...expSel.options].some((o) => o.value === state.expansions)) {
+        expSel.value = state.expansions;
+      }
+
+      document.getElementById("undo-btn").disabled = !state.can_undo;
+      document.getElementById("ai-move-btn").disabled = state.is_terminal;
+
+      const occ = state.nodes.filter((n) => n.is_occupied).length;
+      const bnd = state.nodes.length - occ;
+      document.getElementById("meta-ply").textContent = state.ply;
+      document.getElementById("meta-result").textContent = state.result;
+      document.getElementById("meta-nodes").textContent = `${occ} / ${bnd}`;
+      document.getElementById("meta-legal").textContent = state.legal_actions.length;
+      document.getElementById("meta-zobrist").textContent = state.zobrist_hash;
+      document.getElementById("meta-last").textContent = state.last_action ? state.last_action.label : "-";
+
+      const ev = state.heuristic_white;
+      document.getElementById("meta-eval").textContent = (ev >= 0 ? "+" : "") + ev.toFixed(3);
+
+      const history = state.eval_history || [];
+      const latestPt = history.length ? history[history.length - 1] : null;
+      const hasGnn = latestPt && latestPt.neural !== null && latestPt.neural !== undefined;
+      const gnnRow = document.getElementById("meta-gnn-row");
+      gnnRow.hidden = !hasGnn;
+      document.getElementById("legend-gnn").hidden = !hasGnn;
+      if (hasGnn) {
+        const gnnVal = latestPt.neural;
+        document.getElementById("meta-gnn-eval").textContent = (gnnVal >= 0 ? "+" : "") + gnnVal.toFixed(3);
+      }
+
+      const barVal = hasGnn ? latestPt.neural : ev;
+      const pct = Math.max(0, Math.min(100, ((barVal + 1) / 2) * 100));
+      document.getElementById("eval-fill").style.width = `${pct.toFixed(1)}%`;
+
+      renderEvalChart(history, hasGnn);
+
+      const mctsPanel = document.getElementById("mcts-panel");
+      if (state.ai_info && state.ai_info.top_moves) {
+        mctsPanel.innerHTML = state.ai_info.top_moves.map((m) => `
+          <div class="mcts-row">
+            <span>${m.label}</span>
+            <span>${(m.prob * 100).toFixed(1)}%</span>
+            <span>Q=${m.q >= 0 ? "+" : ""}${m.q.toFixed(2)}</span>
+          </div>
+        `).join("");
+      }
+
+      if (state.is_terminal) {
+        hintBar.textContent = `Game finished: ${state.result}. Click Reset or Undo.`;
+      } else if (selectedHandPiece) {
+        hintBar.textContent = `Placing ${PIECE_NAMES[selectedHandPiece]}: click a highlighted green hex.`;
+      } else if (selectedSourceKey) {
+        hintBar.textContent = `Moving from (${selectedSourceKey}): click a highlighted green destination.`;
+      } else {
+        hintBar.textContent = "Click a piece in hand to place, or click a friendly tile (blue dot) to move.";
+      }
+    }
+
+    function renderEvalChart(history, hasGnn) {
+      const chart = document.getElementById("eval-chart");
+      chart.innerHTML = "";
+      const W = 240, H = 86;
+      const padL = 22, padR = 8, padT = 8, padB = 8;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const midY = padT + plotH / 2;
+
+      const yFor = (v) => padT + ((1 - Math.max(-1, Math.min(1, v))) / 2) * plotH;
+
+      // Subtle White-advantage / Black-advantage background halves
+      chart.appendChild(svgEl("rect", {
+        x: padL, y: padT, width: plotW, height: plotH / 2,
+        fill: "rgba(96, 165, 250, 0.06)",
+      }));
+      chart.appendChild(svgEl("rect", {
+        x: padL, y: midY, width: plotW, height: plotH / 2,
+        fill: "rgba(15, 23, 42, 0.08)",
+      }));
+
+      // +1 / 0 / -1 guide lines & labels
+      for (const [val, lbl, dashed] of [[1, "+1", false], [0, "0", true], [-1, "-1", false]]) {
+        const y = yFor(val);
+        chart.appendChild(svgEl("line", {
+          x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1),
+          stroke: "rgba(148, 163, 184, 0.35)",
+          "stroke-width": dashed ? "1" : "0.7",
+          "stroke-dasharray": dashed ? "3 3" : "",
+        }));
+        const t = svgEl("text", {
+          x: padL - 4, y: (y + 3).toFixed(1),
+          "text-anchor": "end", fill: "#94a3b8", "font-size": "8",
+        });
+        t.textContent = lbl;
+        chart.appendChild(t);
+      }
+
+      if (!history.length) return;
+      const maxIdx = Math.max(1, history.length - 1);
+      const xFor = (i) => padL + (history.length === 1 ? plotW : (i / maxIdx) * plotW);
+
+      // Area fill under heuristic curve toward 0
+      const heurPts = history.map((pt, i) => [xFor(i), yFor(pt.heuristic)]);
+      if (heurPts.length >= 2) {
+        const areaD = [
+          `M ${heurPts[0][0].toFixed(1)} ${midY.toFixed(1)}`,
+          ...heurPts.map(([x, y]) => `L ${x.toFixed(1)} ${y.toFixed(1)}`),
+          `L ${heurPts[heurPts.length - 1][0].toFixed(1)} ${midY.toFixed(1)} Z`,
+        ].join(" ");
+        chart.appendChild(svgEl("path", {
+          d: areaD,
+          fill: "rgba(59, 130, 246, 0.16)",
+        }));
+        chart.appendChild(svgEl("polyline", {
+          points: heurPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
+          fill: "none",
+          stroke: "#3b82f6",
+          "stroke-width": "1.8",
+          "stroke-linejoin": "round",
+          "stroke-linecap": "round",
+        }));
+      }
+      const lastH = heurPts[heurPts.length - 1];
+      chart.appendChild(svgEl("circle", {
+        cx: lastH[0].toFixed(1), cy: lastH[1].toFixed(1), r: "3", fill: "#3b82f6",
+      }));
+
+      // Overlay AlphaZero GNN curve if loaded
+      if (hasGnn) {
+        const gnnPts = history
+          .map((pt, i) => (pt.neural !== null && pt.neural !== undefined ? [xFor(i), yFor(pt.neural)] : null))
+          .filter(Boolean);
+        if (gnnPts.length >= 2) {
+          chart.appendChild(svgEl("polyline", {
+            points: gnnPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
+            fill: "none",
+            stroke: "#f59e0b",
+            "stroke-width": "2",
+            "stroke-linejoin": "round",
+            "stroke-linecap": "round",
+          }));
+        }
+        if (gnnPts.length) {
+          const lastG = gnnPts[gnnPts.length - 1];
+          chart.appendChild(svgEl("circle", {
+            cx: lastG[0].toFixed(1), cy: lastG[1].toFixed(1), r: "3.2", fill: "#f59e0b",
+          }));
+        }
+      }
+
+      document.getElementById("eval-chart-range").textContent =
+        history.length > 1 ? `Ply 0–${history[history.length - 1].ply}` : `Ply ${history[0].ply}`;
+    }
+
+    function render() {
+      renderHands();
+      renderBoard();
+      renderMeta();
+    }
+
+    async function doAiMove() {
+      if (busy || !state || state.is_terminal) return;
+      busy = true;
+      const btn = document.getElementById("ai-move-btn");
+      btn.disabled = true;
+      btn.textContent = "Thinking...";
+      try {
+        const agent = document.getElementById("agent-select").value;
+        const sims = Number(document.getElementById("sims-input").value) || 50;
+        state = await api("/api/ai-move", "POST", { agent, sims });
+        selectedHandPiece = null;
+        selectedSourceKey = null;
+        render();
+      } finally {
+        btn.textContent = "AI Move";
+        btn.disabled = state.is_terminal;
+        busy = false;
+      }
+    }
+
+    function stopAutoPlay() {
+      if (autoPlayTimer) {
+        clearTimeout(autoPlayTimer);
+        autoPlayTimer = null;
+      }
+      document.getElementById("autoplay-btn").textContent = "Auto-Play";
+    }
+
+    async function autoPlayStep() {
+      if (!state || state.is_terminal) {
+        stopAutoPlay();
+        return;
+      }
+      await doAiMove();
+      if (autoPlayTimer !== null && state && !state.is_terminal) {
+        autoPlayTimer = setTimeout(autoPlayStep, 180);
+      } else {
+        stopAutoPlay();
+      }
+    }
+
+    document.getElementById("ai-move-btn").addEventListener("click", doAiMove);
+    document.getElementById("autoplay-btn").addEventListener("click", () => {
+      if (autoPlayTimer !== null) {
+        stopAutoPlay();
+      } else {
+        document.getElementById("autoplay-btn").textContent = "Stop Auto";
+        autoPlayTimer = setTimeout(autoPlayStep, 50);
+      }
+    });
+    document.getElementById("pass-btn").addEventListener("click", () => {
+      applyAction({ action_type: "PASS" });
+    });
+    document.getElementById("reload-model-btn").addEventListener("click", async () => {
+      state = await api("/api/reload-model", "POST", {});
+      render();
+    });
+    document.getElementById("undo-btn").addEventListener("click", async () => {
+      stopAutoPlay();
+      state = await api("/api/undo", "POST");
+      selectedHandPiece = null;
+      selectedSourceKey = null;
+      render();
+    });
+    document.getElementById("reset-btn").addEventListener("click", async () => {
+      stopAutoPlay();
+      const expansions = document.getElementById("expansions-select").value;
+      state = await api("/api/reset", "POST", { expansions });
+      selectedHandPiece = null;
+      selectedSourceKey = null;
+      render();
+    });
+
+    for (const id of ["toggle-boundary", "toggle-edges", "toggle-pinned", "toggle-coords"]) {
+      document.getElementById(id).addEventListener("change", renderBoard);
+    }
+
+    (async () => {
+      state = await api("/api/state");
+      render();
+    })();
+  </script>
+</body>
+</html>
