@@ -1,6 +1,6 @@
 # Game Engine & Rules (`alphahive.core` & `alphahive.engine`)
 
-The core engine implements the complete base rules of Hive (plus reserved enum slots for the Mosquito, Ladybug, and Pillbug expansions) on top of a sparse, coordinate-backed directional hex graph.
+The core engine implements the complete rules of **Hive** — both Base and the **MLP** expansions (**Mosquito**, **Ladybug**, and **Pillbug**, including Pillbug special warp and stun rules) — on top of a sparse, coordinate-backed directional hex graph.
 
 ---
 
@@ -32,7 +32,12 @@ Each player starts with 11 base tiles (`BASE_HAND_COUNTS`):
 - **Grasshopper (`G`, 3)**: 3
 - **Soldier Ant (`A`, 4)**: 3
 
-Expansion slots (`MOSQUITO = 5`, `LADYBUG = 6`, `PILLBUG = 7`) are reserved in `PieceType` and `GameConfig` so enabling them later does not require renumbering enums or retraining tensor indices. Each placed tile is represented by an immutable `Piece(color, piece_type, piece_number)` with a UHP-style label (e.g., `wQ`, `bA1`, `wB2`).
+Optional expansion tiles (1 each per player when enabled via `GameConfig` / `--expansions m|ml|mlp`):
+- **Mosquito (`M`, 5)**: 1
+- **Ladybug (`L`, 6)**: 1
+- **Pillbug (`P`, 7)**: 1
+
+Each placed tile is represented by an immutable `Piece(color, piece_type, piece_number)` with a UHP-style label (e.g., `wQ`, `bA1`, `wB2`, `wM`, `bL`, `wP`).
 
 ### Actions and Configuration
 - `Action` represents one of three `ActionType`s: `PLACE(piece_type, target)`, `MOVE(source, target)`, or `PASS`.
@@ -108,6 +113,9 @@ Implements the official 3D Hive gate rule for Beetles climbing up, across, or do
 | **Grasshopper** | For each of the 6 directions, requires an occupied immediate neighbor, then steps straight until reaching the first empty boundary hex. |
 | **Spider** | Depth-3 search using `can_ground_slide` without revisiting `origin`, `n1`, or `n2`; returns deduplicated sorted targets. |
 | **Soldier Ant** | Breadth-First Search (BFS) over `can_ground_slide` around the hive perimeter (ignoring `origin`); returns all reachable empty hexes. |
+| **Mosquito** | When stacked (`height >= 2`), moves as a Beetle; on ground, copies the union of movement capabilities of all adjacent top pieces (including Pillbug special warp when adjacent to an un-stunned Pillbug, but cannot copy another Mosquito). |
+| **Ladybug** | Exactly 3 steps: 2 steps moving on top of occupied hexes (`can_beetle_step` onto occupied) followed by 1 step climbing down onto an empty boundary hex (`can_beetle_step` onto empty). |
+| **Pillbug** | Moves 1 step via `can_ground_slide` AND can use its special ability (when un-stunned on ground) to lift an adjacent unstacked, unpinned, un-stunned piece (friendly or opponent) over itself and drop it onto an adjacent empty hex (subject to 3D gate checks). Any piece moved or warped by a Pillbug is **stunned** for the immediately following ply (cannot move or use a special ability on the next turn). |
 
 ---
 

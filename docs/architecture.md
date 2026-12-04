@@ -13,22 +13,22 @@ flowchart TD
     subgraph Core["Core Game Engine (alphahive.core)"]
         G[HiveGraph & HexNode<br/>Sparse 6-dir planar graph]
         T[Topology<br/>Tarjan cut-vertices & 2D/3D gates]
-        M[Move Generator<br/>Q, B, G, S, A]
+        M[Move Generator<br/>Q, B, G, S, A + M, L, P]
         S[GameState & Zobrist<br/>Rules, hands, 3-fold repetition]
         G --> T --> M --> S
     end
 
     subgraph Search["Search & Evaluation (alphahive.mcts + alphahive.nn)"]
-        ENC[Graph Feature Encoder<br/>21 node / 22 global features]
+        ENC[Graph Feature Encoder<br/>22 node / 22 global features]
         SYM[D6 Symmetry<br/>12-fold edge_dir permutation]
         GNN[HiveGNN / Hex Graph Transformer<br/>Directional MPNN + Optional Global Attention]
-        MCTS[PUCT MCTS<br/>FPU, Dirichlet noise, tree reuse]
+        MCTS[PUCT MCTS + Solver<br/>FPU, Dirichlet noise, tree reuse, proven bounds]
         S --> ENC --> GNN --> MCTS
         MCTS --> S
     end
 
     subgraph Train["Training Loop (alphahive.training)"]
-        POOL[SelfPlayPool<br/>Multi-process CPU workers]
+        POOL[SelfPlayPool<br/>Multi-process CPU workers +<br/>Optional MPS GPU Inference Server]
         BUF[ReplayBuffer<br/>FIFO queue + atomic pickle]
         OPT[AlphaZeroTrainer<br/>AdamW + CosineAnnealingLR on MPS/CPU]
         ARENA[Arena & Benchmarks<br/>Gating + vs Random / Heuristic /<br/>MCTS-Heuristic / Milestone]
@@ -38,11 +38,13 @@ flowchart TD
         CKPT -->|Weights| POOL
     end
 
-    subgraph UI["Interfaces (alphahive.web & alphahive.engine)"]
+    subgraph UI["Interfaces (alphahive.web, alphahive.engine, alphahive_bot)"]
         WEB[Web Visualizer<br/>HTTP API + SVG Hex Board]
         CLI[Terminal CLI & Opening Analyzer]
+        BOT[hivegame.com Bot<br/>WebSocket + UHP + Hybrid MCTS/AB]
         CKPT -.->|Hot-reload / Load| WEB
         CKPT -.-> CLI
+        CKPT -.-> BOT
         S --> WEB
         MCTS --> WEB
     end
@@ -59,9 +61,10 @@ All application code lives under `src/alphahive/`:
 | `alphahive.core` | Rules engine, sparse hex graph, topology, move generation, hashing, ASCII rendering | `types.py`, `graph.py`, `topology.py`, `moves.py`, `state.py`, `zobrist.py`, `render.py` |
 | `alphahive.mcts` | AlphaZero-style PUCT Monte Carlo Tree Search and pluggable leaf evaluators | `search.py`, `evaluator.py` |
 | `alphahive.nn` | Graph tensor encoding, pure-PyTorch directional MPNN / Hex Graph Transformer, neural evaluator, $D_6$ symmetries | `features.py`, `model.py`, `evaluator.py`, `symmetry.py` |
-| `alphahive.training` | Self-play generation, parallel worker pool, replay buffer, training loop, arena gating, benchmarks, CLI harness | `selfplay.py`, `parallel.py`, `buffer.py`, `trainer.py`, `arena.py`, `benchmark_eval.py`, `run.py`, `status.py` |
-| `alphahive.engine` | Baseline agents (`RandomAgent`, `HeuristicAgent`), match runner, terminal CLI, opening theory analyzer, speed benchmark | `agents.py`, `playout.py`, `cli.py`, `analyze.py`, `benchmark.py` |
+| `alphahive.training` | Self-play generation, parallel worker pool, GPU inference server, sparring & game seeding, replay buffer, training loop, arena gating, benchmarks, CLI harness | `selfplay.py`, `parallel.py`, `gpu_inference.py`, `seed_games.py`, `buffer.py`, `trainer.py`, `arena.py`, `benchmark_eval.py`, `run.py`, `status.py` |
+| `alphahive.engine` | Baseline agents (`RandomAgent`, `HeuristicAgent`), match runner, terminal CLI, opening theory analyzer, tactical puzzles, speed benchmark | `agents.py`, `playout.py`, `cli.py`, `analyze.py`, `puzzles.py`, `pdf_renderer.py`, `benchmark.py` |
 | `alphahive.web` | Local threaded HTTP server, JSON state serializer, and single-file interactive SVG web UI | `server.py`, `serializer.py`, `index.html` |
+| `alphahive_bot` (`bot/`) | Isolated standalone hivegame.com WebSocket bot with UHP bridge, hybrid MCTS-Solver + top-K Alpha-Beta verification, clock management, and JSONL game logging | `cli.py`, `runner.py`, `client.py`, `game_session.py`, `model_engine.py`, `uhp.py`, `game_log.py` |
 
 ---
 

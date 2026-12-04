@@ -1,6 +1,6 @@
 # AlphaHive
 
-An AlphaZero-style, pure *tabula rasa* self-learning AI for the tabletop strategy game **Hive**, built on a Directional Message-Passing Graph Neural Network / Hex Graph Transformer (`HiveGNN`), PUCT Monte Carlo Tree Search, and 12-fold Dihedral ($D_6$) symmetry augmentation.
+An AlphaZero-style, pure *tabula rasa* self-learning AI for the tabletop strategy game **Hive** (Base and **MLP** — Mosquito, Ladybug, Pillbug — expansions), built on a Directional Message-Passing Graph Neural Network / Hex Graph Transformer (`HiveGNN`), PUCT Monte Carlo Tree Search with MCTS-Solver, and 12-fold Dihedral ($D_6$) symmetry augmentation.
 
 ---
 
@@ -77,14 +77,19 @@ Key CLI flags for `alphahive.training.run`:
 - `--iterations N`: Number of iterations (`0` = unlimited).
 - `--games-per-iter N`: Self-play games generated per iteration (default `24`).
 - `--workers N`: Parallel CPU self-play workers (default `min(12, cpu_count - 2)`).
-- `--sims N` / `--fast-sims M` / `--full-search-prob P`: KataGo playout cap randomization settings (`80` / `16` / `0.25`; set `--full-search-prob 1.0` to disable).
+- `--expansions STR`: Enabled Hive expansions shorthand: `""` (Base), `"m"`, `"ml"`, or `"mlp"` (Mosquito, Ladybug, Pillbug).
+- `--sims N` / `--fast-sims M` / `--full-search-prob P`: KataGo playout cap randomization settings (`80` / `16` / `0.25`; set `--full-search-prob 1.0` to disable). Optional `--sharp-full-search-prob` / `--sharp-sims` boost search on sharp tactical turns.
+- `--gpu-inference` / `--mcts-batch-size B` / `--gpu-max-batch-size M`: Serve batched virtual-loss MCTS leaf inference centrally on MPS/GPU across all workers.
 - `--hidden-dim D` / `--layers L`: `HiveGNN` width and depth (default `96` / `4`).
 - `--global-attention` / `--num-heads H`: Enable Hex Graph Transformer multi-head self-attention in every layer (default `4` heads).
 - `--init-from-buffer PATH` / `--init-steps N`: Bootstrap a fresh model from an existing `replay_buffer.pkl` before starting self-play (default `300` steps; skipped when `--resume` restores `latest_state.pt`).
-- `--arena-games N`: Enable head-to-head checkpoint gating against `best_model` (`0` = disabled, always promote latest).
-- `--benchmark-every N` / `--benchmark-games K`: Periodically benchmark against Random & 1-ply Heuristic baselines.
+- `--sparring-checkpoint PATH` / `--sparring-prob P` / `--sparring-stop-threshold T`: Play a fraction of self-play games against a frozen opponent checkpoint, auto-disabling after 2 consecutive `vsMilestone >= T` hits (default `0.70`).
+- `--seed-from-games PATH` / `--seed-prob P` (and `--endgame-seed-games PATH`): Seed a fraction of self-play starts from logged online or tournament JSONL games.
+- `--arena-games N` / `--arena-sims S`: Enable head-to-head checkpoint gating against `best_model` (`0` = disabled, always promote latest; default `35` sims).
+- `--benchmark-every N` / `--benchmark-games K` / `--benchmark-sims S`: Periodically benchmark against Random & 1-ply Heuristic baselines (default `50` sims).
 - `--benchmark-mcts-games K` / `--benchmark-mcts-sims S`: Include MCTS-Heuristic opponent in periodic benchmarks (default `0` games / `40` sims).
 - `--milestone-checkpoint PATH` / `--milestone-games K`: Benchmark periodically against a frozen milestone `.pt` checkpoint (default `6` games).
+- `--value-discount D`: Optional per-ply tempo discount on value targets (e.g., `0.995`; `1.0` disables).
 - `--no-symmetry`: Disable 12-fold $D_6$ symmetry augmentation.
 
 ---
@@ -166,8 +171,9 @@ uv run pytest
 Detailed technical documentation is available in [`docs/`](docs/):
 
 - **[Architecture Overview](docs/architecture.md)** — High-level data flow, package layout, and design principles.
-- **[Game Engine & Rules](docs/game-engine.md)** — Hybrid directional hex graph, Tarjan's One-Hive cut-vertex detection, 2D/3D gates, piece movement, and translation-invariant Zobrist hashing.
-- **[Monte Carlo Tree Search](docs/mcts.md)** — PUCT with First Play Urgency, Dirichlet noise, subtree reuse, and pluggable leaf evaluators.
-- **[Neural Network & Features](docs/neural-network.md)** — 21 node & 22 global features, `HiveGNN` directional message passing, Hex Graph Transformer global self-attention, graph-native policy/value heads, and $D_6$ symmetry augmentation.
-- **[Training Pipeline](docs/training-pipeline.md)** — Self-play, KataGo playout cap randomization, parallel workers, replay buffer bootstrapping, optimization, arena gating, MCTS-Heuristic & milestone benchmarks, and resumable checkpointing.
+- **[Game Engine & Rules](docs/game-engine.md)** — Hybrid directional hex graph, Tarjan's One-Hive cut-vertex detection, 2D/3D gates, Base + MLP piece movement, and translation-invariant Zobrist hashing.
+- **[Monte Carlo Tree Search](docs/mcts.md)** — PUCT with First Play Urgency, MCTS-Solver exact win/loss proofs, virtual-loss batching, Dirichlet noise, subtree reuse, and pluggable leaf evaluators.
+- **[Neural Network & Features](docs/neural-network.md)** — 22 node & 22 global features, `HiveGNN` directional message passing, Hex Graph Transformer global self-attention, graph-native policy/value heads, and $D_6$ symmetry augmentation.
+- **[Training Pipeline](docs/training-pipeline.md)** — Self-play, KataGo playout cap randomization, GPU batched inference, sparring & game seeding, parallel workers, replay buffer bootstrapping, optimization, arena gating, MCTS-Heuristic & milestone benchmarks, and resumable checkpointing.
 - **[Web Visualizer & API](docs/web-visualizer.md)** — HTTP REST API reference, JSON state schema, and interactive SVG UI features.
+- **[hivegame.com Live Bot](bot/README.md)** — Standalone WebSocket bot with UHP bridge, hybrid MCTS-Solver + top-K Alpha-Beta verification, clock management, and Q-guarded opening variety.

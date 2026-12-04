@@ -107,6 +107,15 @@ PYTHONPATH=bot/src:src uv run python -m alphahive_bot \
   --max-sims 400
 ```
 
+## Search & Engine Features
+
+- **Hybrid MCTS-Solver + Selective Top-K Alpha-Beta Verification** (enabled by default; pass `--no-ab-verify` to disable):
+  - **MCTS-Solver**: Exact terminal wins/losses are backpropagated through the MCTS tree (`proven_value ∈ {+1, -1}`), allowing immediate selection of forced mates, avoidance of forced losses, and early stopping once the root is proven.
+  - **2-Ply Refutation Veto**: On non-opening turns (`ply >= 4`), a time-capped selective 2-ply Alpha-Beta check verifies the top 5 MCTS candidates against critical opponent replies (including Queen climbs, Pillbug warps, and top policy moves). It acts as a strict refutation veto — only overriding MCTS's top choice when the 2-ply minimax drops sharply (`>= 0.25`) below MCTS's own Q-value and a safer alternative avoids the refutation without sacrificing deep MCTS evaluation.
+- **Q-Guarded Opening Variety**: On the first `--opening-temp-plies` plies (default `4`), the bot samples moves with temperature `--opening-temp` (default `0.45`; set `0.0` for deterministic argmax) restricted to high-visit, high-Q candidates (`visit_count >= 15%` of max visits and `q_value >= best_q - 0.10`), avoiding repeated deterministic lines without blundering openings.
+- **Dynamic Clock Management**: Scales simulation budgets between `--min-sims` (default `25`) and `--max-sims` (default `4000`) within `--max-move-time` (default `20.0s`) for RealTime games. Pass `--no-clock-management` to always run fixed `--sims`.
+- **Game Logging**: Finished games and per-turn MCTS evaluations are appended to `--game-log` (default `online_games.jsonl`), which can also be fed back into training via `--seed-from-games`.
+
 ## Running Tests
 
 From the repository root:

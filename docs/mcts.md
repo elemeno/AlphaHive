@@ -40,6 +40,7 @@ Each `MCTSNode` uses `__slots__` and stores:
 - `raw_prior: float` — original unperturbed prior from the evaluator, preserved so noise can be cleanly removed or re-applied on subtree reuse.
 - `visit_count: int` ($N$) and `value_sum: float` ($W$).
 - `children: dict[Action, MCTSNode]` and `is_expanded: bool`.
+- `proven_value: int | None` — **MCTS-Solver** exact minimax bound from `parent.player`'s perspective (`+1` = proven win, `-1` = proven loss, `None` = unproven).
 
 ### Sign Convention
 `value_sum` and `q_value = value_sum / visit_count` always store the expected outcome from **`parent.player`'s perspective** (the player who chose `self.action` to reach `self`). That way, when `parent` selects among its children, higher `child.q_value` is always better for `parent.player`.
@@ -90,15 +91,26 @@ At a leaf node:
 - If `sim_state.is_terminal`, `leaf_value = terminal_value(sim_state)`.
 - Otherwise, `child_priors, leaf_value = evaluator.evaluate(sim_state, legal_actions)` and `node.expand(child_priors)`.
 
-### 3. Backpropagation
+### 3. Backpropagation & MCTS-Solver
 Because `leaf_value` is from `node.player`'s perspective while `node.value_sum` is stored from `node.parent.player`'s perspective, backpropagation initializes `value_for_parent = -leaf_value` and walks up to the root, incrementing `visit_count += 1`, adding `value_for_parent` to `value_sum`, and negating `value_for_parent` at each ply.
 
-### Policy Target $\pi$ and Action Selection
+When a terminal win or loss is reached (`leaf_value == ±1.0`), **MCTS-Solver** (`_propagate_proven`) also propagates exact minimax bounds up the tree:
+- If any child of `parent` has `proven_value == +1`, then `parent` is a proven loss for its own parent (`parent.proven_value = -1`).
+- If **all** children of an expanded `parent` have `proven_value == -1`, then `parent` is a proven win for its own parent (`parent.proven_value = +1`).
+- During selection (`select_child`), a child with `proven_value == +1` is chosen immediately, while children with `proven_value == -1` are penalized (`-1e9 + q_value`) so search avoids proven-losing lines.
+- On greedy searches (`temperature <= 1e-6`), search stops early as soon as a root child is proven winning (`proven_value == +1`) or all root children are proven losing.
+
+### Batched Virtual-Loss Evaluation
+When `eval_batch_size > 1` (e.g., paired with the centralized MPS GPU inference server during training), `MCTS.search()` collects up to `eval_batch_size` leaves per pass, temporarily applying `virtual_loss` along each in-flight path to encourage diverse leaf selection, evaluates the batch in one `evaluate_batch()` call, and removes the virtual loss during backpropagation.
+
+### Policy Target $\pi$, Action Selection & Opening Temperature
 After simulations finish:
 - The policy target $\pi(a) = N(s_{\text{root}}, a) / \sum_b N(s_{\text{root}}, b)$ is computed from raw visit counts.
 - Action selection uses `temperature` ($T$):
+  - If any root child has `proven_value == +1`, greedy selection picks a proven winning move directly; otherwise, proven-losing children (`proven_value == -1`) are excluded when any non-losing alternative exists.
   - If $T \le 10^{-6}$ (greedy): uniformly breaks ties among actions with the maximum visit count.
   - Otherwise: samples proportionally to $N(s_{\text{root}}, a)^{1/T}$.
+- **`MCTSAgent`** also supports optional Q-guarded opening variety (`opening_temperature`, `opening_temp_plies`), which samples among high-visit, high-Q root moves (`visit_count >= 15%` of max visits and `q_value >= best_q - 0.10`) on the first `opening_temp_plies` plies before switching to greedy selection.
 
 ---
 
@@ -112,3 +124,5 @@ After simulations finish:
 | `dirichlet_alpha` | `0.3` | Dirichlet concentration parameter at root |
 | `dirichlet_epsilon` | `0.0` | Mixing weight for root noise (`0.25` in self-play) |
 | `temperature` | `0.0` | Sampling temperature (`0.0` = greedy argmax) |
+| `eval_batch_size` | `1` | Virtual-loss leaf batch size per neural inference call |
+| `virtual_loss` | `1.0` | Temporary penalty applied to in-flight nodes during batched search |

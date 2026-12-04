@@ -8,8 +8,8 @@ Because a Hive board grows and shifts arbitrarily across an unbounded hex plane,
 
 `encode_state(state)` converts a `GameState` into an `EncodedGraph` strictly from **`state.current_player`'s perspective** ("me" vs. "opp"). First, `compute_articulation_points(state.graph)` is run to populate pinning flags. Nodes are ordered by `sorted(graph.nodes.keys())`, and every directed edge `(src, dst, edge_dir)` between adjacent instantiated nodes is recorded (`edge_dir` in `0..5`).
 
-### Node Features (`NODE_FEAT_DIM = 21`)
-Each `HexNode` (both occupied hexes and empty 1-ring boundary hexes) gets a 21-dimensional `float32` vector:
+### Node Features (`NODE_FEAT_DIM = 22`)
+Each `HexNode` (both occupied hexes and empty 1-ring boundary hexes) gets a 22-dimensional `float32` vector:
 
 | Index | Feature | Encoding / Normalization |
 | :---: | :--- | :--- |
@@ -19,7 +19,7 @@ Each `HexNode` (both occupied hexes and empty 1-ring boundary hexes) gets a 21-d
 | `3` | `stack_height` | `min(height, 5) / 5.0` |
 | `4` | `top_is_me` | `1.0` if top piece belongs to `current_player` |
 | `5` | `top_is_opp` | `1.0` if top piece belongs to opponent |
-| `6..13` | `top_piece_type` | One-hot over `PieceType (0..7)` (5 base + 3 reserved expansion slots) |
+| `6..13` | `top_piece_type` | One-hot over `PieceType (0..7)` (5 base + Mosquito, Ladybug, Pillbug) |
 | `14` | `contains_my_queen` | `1.0` if `current_player`'s Queen is anywhere in the stack (even buried) |
 | `15` | `contains_opp_queen` | `1.0` if opponent's Queen is anywhere in the stack |
 | `16` | `my_buried_count` | `min(count, 4) / 4.0` (own pieces strictly beneath the top piece) |
@@ -27,6 +27,7 @@ Each `HexNode` (both occupied hexes and empty 1-ring boundary hexes) gets a 21-d
 | `18` | `occupied_neighbors` | `(number of occupied neighbors) / 6.0` |
 | `19` | `adj_to_my_queen` | `1.0` if this hex is adjacent to `current_player`'s Queen |
 | `20` | `adj_to_opp_queen` | `1.0` if this hex is adjacent to opponent's Queen |
+| `21` | `is_stunned` | `1.0` if this hex holds the piece moved/warped on the previous ply (Pillbug stun rule), else `0.0` |
 
 ### Global Features (`GLOBAL_FEAT_DIM = 22`)
 Each graph also carries a 22-dimensional global state vector:
@@ -63,7 +64,7 @@ Default hyperparameters (`GNNConfig`):
 
 ```mermaid
 flowchart TD
-    NF["Node Features (N, 21)"] --> NE["node_encoder<br/>Linear → LayerNorm → SiLU"]
+    NF["Node Features (N, 22)"] --> NE["node_encoder<br/>Linear → LayerNorm → SiLU"]
     GF["Global Features (B, 22)"] --> GE["global_encoder<br/>Linear → LayerNorm → SiLU"]
     NE --> L["num_layers × DirectionalMPNNLayer<br/>Gated directional edges +<br/>Residual node update +<br/>Optional PerGraphMultiHeadAttention +<br/>Residual global update"]
     GE --> L
@@ -80,7 +81,7 @@ flowchart TD
 ```
 
 ### Input Encoders
-- `node_encoder`: `Linear(21, d) -> LayerNorm(d) -> SiLU()`
+- `node_encoder`: `Linear(22, d) -> LayerNorm(d) -> SiLU()`
 - `global_encoder`: `Linear(22, d) -> LayerNorm(d) -> SiLU()`
 
 ### `DirectionalMPNNLayer`
@@ -115,7 +116,7 @@ Each of the `num_layers` blocks updates both node embeddings $h$ and global embe
 
 A hexagonal board has 12 isometric symmetries: **6 rotations** ($0^\circ, 60^\circ, \dots, 300^\circ$) $\times$ **2 reflections**.
 
-Because all 21 node features, all 22 global features, and all graph-indexed action tuples `(src_node, dst_node, piece_type)` are completely invariant under rotation and reflection, applying any symmetry $s \in \{0, \dots, 11\}$ to an `EncodedGraph` reduces to a single **$O(E)$ lookup-table permutation of `edge_dir`**:
+Because all 22 node features, all 22 global features, and all graph-indexed action tuples `(src_node, dst_node, piece_type)` are completely invariant under rotation and reflection, applying any symmetry $s \in \{0, \dots, 11\}$ to an `EncodedGraph` reduces to a single **$O(E)$ lookup-table permutation of `edge_dir`**:
 - **Rotations** ($k \in 0..5$): $d \mapsto (d + k) \bmod 6$
 - **Reflections** ($k \in 0..5$): $d \mapsto (k - d) \bmod 6$
 
