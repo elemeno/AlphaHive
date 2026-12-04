@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from alphahive.core.state import GameState
-from alphahive.core.types import Color, GameConfig, GameResult
+from alphahive.core.types import Color, GameConfig, GameResult, PieceType
 from alphahive.mcts.evaluator import Evaluator
 from alphahive.mcts.search import MCTS, MCTSConfig, MCTSNode
 from alphahive.nn.evaluator import NeuralEvaluator
@@ -51,6 +51,53 @@ class SelfPlayConfig:
     endgame_seed_min_rating: float = 0.0
     endgame_seed_exclude_stages: tuple[str, ...] = ()
     endgame_seed_full_search_prob: float | None = None
+    sharp_full_search_prob: float | None = None
+    sharp_simulations: int | None = None
+    value_discount: float = 1.0
+    sparring_checkpoint: str | None = None
+    sparring_prob: float = 0.0
+
+
+_SPARRING_EVAL_CACHE: dict[tuple[str, str], NeuralEvaluator] = {}
+
+
+def _load_sparring_evaluator(path: str, device: str = "cpu") -> NeuralEvaluator:
+    """Load and cache a frozen sparring ``.pt`` checkpoint inside each worker process."""
+    key = (path, device)
+    cached = _SPARRING_EVAL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from alphahive.training.trainer import load_checkpoint
+
+    sparring_model, _ = load_checkpoint(path, device=device)
+    sparring_model.eval()
+    ev = NeuralEvaluator(sparring_model, device=device)
+    _SPARRING_EVAL_CACHE[key] = ev
+    return ev
+
+
+def _is_sharp_position(state: GameState) -> bool:
+    """Return True if the board is in a sharp tactical state (4/6+ Queen, covered Queen, or Pillbug by Queen)."""
+    for color in (Color.WHITE, Color.BLACK):
+        q_coord = state.queen_coords[color]
+        if q_coord is None:
+            continue
+        q_node = state.graph.nodes[q_coord]
+        if q_node.height > 1:
+            return True
+        occ_nbs = 0
+        for nb in q_node.neighbors:
+            if nb is not None and nb.is_occupied:
+                occ_nbs += 1
+                if (
+                    nb.height == 1
+                    and nb.top_piece is not None
+                    and nb.top_piece.piece_type is PieceType.PILLBUG
+                ):
+                    return True
+        if occ_nbs >= 4:
+            return True
+    return False
 
 
 def _outcome_for_player(result: GameResult, player: Color) -> float:
@@ -69,6 +116,7 @@ def run_self_play_game(
     seed: int | None = None,
     *,
     evaluator_override: Evaluator | None = None,
+    sparring_evaluator_override: Evaluator | None = None,
 ) -> tuple[list[TrainingSample], GameResult, int]:
     """Play one complete self-play game using ``model`` (or ``evaluator_override``) + PUCT MCTS.
 
@@ -128,22 +176,37 @@ def run_self_play_game(
         assert model is not None, "Either model or evaluator_override must be provided"
         evaluator = NeuralEvaluator(model, device=cfg.mcts_device)
 
-    mcts = MCTS(
-        evaluator=evaluator,
-        config=MCTSConfig(
-            num_simulations=cfg.num_simulations,
-            c_puct=cfg.c_puct,
-            fpu_reduction=cfg.fpu_reduction,
-            dirichlet_alpha=cfg.dirichlet_alpha,
-            dirichlet_epsilon=cfg.dirichlet_epsilon,
-            temperature=cfg.opening_temperature,
-            eval_batch_size=cfg.eval_batch_size,
-        ),
-        seed=seed,
+    mcts_cfg = MCTSConfig(
+        num_simulations=cfg.num_simulations,
+        c_puct=cfg.c_puct,
+        fpu_reduction=cfg.fpu_reduction,
+        dirichlet_alpha=cfg.dirichlet_alpha,
+        dirichlet_epsilon=cfg.dirichlet_epsilon,
+        temperature=cfg.opening_temperature,
+        eval_batch_size=cfg.eval_batch_size,
     )
+    mcts = MCTS(evaluator=evaluator, config=mcts_cfg, seed=seed)
 
-    pending: list[tuple[EncodedGraph, EncodedActions, np.ndarray, Color]] = []
+    # Optional sparring opponent (e.g. frozen prior-generation champion) for a fraction of games.
+    sparring_mcts: MCTS | None = None
+    sparring_color: Color | None = None
+    has_sparring = sparring_evaluator_override is not None or cfg.sparring_checkpoint is not None
+    if has_sparring and cfg.sparring_prob > 0.0 and rng.random() < cfg.sparring_prob:
+        sparring_eval = (
+            sparring_evaluator_override
+            if sparring_evaluator_override is not None
+            else _load_sparring_evaluator(cfg.sparring_checkpoint or "", device=cfg.mcts_device)
+        )
+        sparring_mcts = MCTS(
+            evaluator=sparring_eval,
+            config=mcts_cfg,
+            seed=(seed + 777_777) if seed is not None else None,
+        )
+        sparring_color = Color.WHITE if rng.random() < 0.5 else Color.BLACK
+
+    pending: list[tuple[EncodedGraph, EncodedActions, np.ndarray, Color, int]] = []
     current_root: MCTSNode | None = None
+    sparring_root: MCTSNode | None = None
 
     while not state.is_terminal:
         temp = (
@@ -151,15 +214,29 @@ def run_self_play_game(
             if state.ply < cfg.temp_threshold_plies
             else cfg.late_temperature
         )
-        is_full_search = (effective_full_search_prob >= 1.0) or (
-            rng.random() < effective_full_search_prob
+        is_sharp = cfg.sharp_full_search_prob is not None and _is_sharp_position(state)
+        turn_full_prob = (
+            max(effective_full_search_prob, cfg.sharp_full_search_prob)
+            if is_sharp and cfg.sharp_full_search_prob is not None
+            else effective_full_search_prob
         )
-        sims = cfg.num_simulations if is_full_search else cfg.fast_simulations
+        turn_full_sims = (
+            cfg.sharp_simulations
+            if is_sharp and cfg.sharp_simulations is not None
+            else cfg.num_simulations
+        )
+        is_full_search = (turn_full_prob >= 1.0) or (rng.random() < turn_full_prob)
+        sims = turn_full_sims if is_full_search else cfg.fast_simulations
 
         legal_actions = state.legal_actions()
-        chosen_action, pi_map, searched_root = mcts.search(
+        use_sparring_turn = sparring_mcts is not None and state.current_player is sparring_color
+        active_mcts = sparring_mcts if use_sparring_turn else mcts
+        active_root = sparring_root if use_sparring_turn else current_root
+        assert active_mcts is not None
+
+        chosen_action, pi_map, searched_root = active_mcts.search(
             state,
-            root=current_root if cfg.reuse_tree else None,
+            root=active_root if cfg.reuse_tree else None,
             num_simulations=sims,
             temperature=temp,
             add_dirichlet_noise=is_full_search,
@@ -172,25 +249,55 @@ def run_self_play_game(
             pi_sum = float(pi_vec.sum())
             if pi_sum > 0:
                 pi_vec /= pi_sum
-            pending.append((enc_graph, enc_actions, pi_vec, state.current_player))
+            pending.append((enc_graph, enc_actions, pi_vec, state.current_player, state.ply))
 
-        if cfg.reuse_tree and chosen_action in searched_root.children:
-            current_root = searched_root.children[chosen_action]
-            current_root.parent = None
-            current_root.action = None
+        if cfg.reuse_tree:
+            # Advance each tree independently (in pure self-play only current_root is used).
+            if use_sparring_turn:
+                if chosen_action in searched_root.children:
+                    sparring_root = searched_root.children[chosen_action]
+                    sparring_root.parent = None
+                    sparring_root.action = None
+                else:
+                    sparring_root = None
+                if current_root is not None and chosen_action in current_root.children:
+                    current_root = current_root.children[chosen_action]
+                    current_root.parent = None
+                    current_root.action = None
+                else:
+                    current_root = None
+            else:
+                if chosen_action in searched_root.children:
+                    current_root = searched_root.children[chosen_action]
+                    current_root.parent = None
+                    current_root.action = None
+                else:
+                    current_root = None
+                if sparring_root is not None and chosen_action in sparring_root.children:
+                    sparring_root = sparring_root.children[chosen_action]
+                    sparring_root.parent = None
+                    sparring_root.action = None
+                else:
+                    sparring_root = None
         else:
             current_root = None
+            sparring_root = None
 
         state.apply_action(chosen_action, validate=False)
 
     result = state.result()
+    final_ply = state.ply
+    discount = cfg.value_discount
     samples = [
         TrainingSample(
             encoded_graph=g,
             encoded_actions=a,
             policy_target=pi,
-            value_target=_outcome_for_player(result, player),
+            value_target=(
+                _outcome_for_player(result, player)
+                * (discount ** max(0, final_ply - sample_ply) if discount < 1.0 else 1.0)
+            ),
         )
-        for g, a, pi, player in pending
+        for g, a, pi, player, sample_ply in pending
     ]
     return samples, result, state.ply

@@ -44,6 +44,7 @@ class MCTSNode:
         "value_sum",
         "children",
         "is_expanded",
+        "proven_value",
     )
 
     def __init__(
@@ -63,6 +64,8 @@ class MCTSNode:
         self.value_sum: float = 0.0
         self.children: dict[Action, MCTSNode] = {}
         self.is_expanded: bool = False
+        # MCTS-Solver exact bound from parent.player's perspective (+1 win, -1 loss, None unproven)
+        self.proven_value: int | None = None
 
     @property
     def q_value(self) -> float:
@@ -88,9 +91,14 @@ class MCTSNode:
         best_child: MCTSNode | None = None
 
         for child in self.children.values():
-            q = child.q_value if child.visit_count > 0 else fpu_value
-            u = c_puct * child.prior * sqrt_parent / (1 + child.visit_count)
-            score = q + u
+            if child.proven_value == 1:
+                return child
+            if child.proven_value == -1:
+                score = -1e9 + child.q_value
+            else:
+                q = child.q_value if child.visit_count > 0 else fpu_value
+                u = c_puct * child.prior * sqrt_parent / (1 + child.visit_count)
+                score = q + u
             if score > best_score:
                 best_score = score
                 best_child = child
@@ -123,6 +131,30 @@ class MCTS:
         self.evaluator: Evaluator = evaluator or HeuristicEvaluator()
         self.config: MCTSConfig = config or MCTSConfig()
         self._rng = np.random.default_rng(seed)
+
+    @staticmethod
+    def _propagate_proven(node: MCTSNode) -> None:
+        """Propagate exact MCTS-Solver proven win (+1) / loss (-1) bounds up the tree."""
+        curr = node
+        while curr.parent is not None and curr.proven_value is not None:
+            parent = curr.parent
+            if parent.proven_value is not None:
+                break
+            if curr.proven_value == 1:
+                # parent.player has a proven winning move -> parent is a proven loss for parent.parent.player
+                parent.proven_value = -1
+                curr = parent
+            elif curr.proven_value == -1:
+                # If ALL moves for parent.player are proven losses, parent is a proven win for parent.parent.player
+                if parent.is_expanded and parent.children and all(
+                    c.proven_value == -1 for c in parent.children.values()
+                ):
+                    parent.proven_value = 1
+                    curr = parent
+                else:
+                    break
+            else:
+                break
 
     @staticmethod
     def _backpropagate(node: MCTSNode, value_for_parent: float) -> None:
@@ -233,6 +265,9 @@ class MCTS:
                 # 2. Expansion & Evaluation
                 if sim_state.is_terminal:
                     leaf_value = terminal_value(sim_state)
+                    if leaf_value != 0.0 and node.proven_value is None:
+                        node.proven_value = 1 if (-leaf_value) > 0.0 else -1
+                        self._propagate_proven(node)
                 else:
                     child_actions = sim_state.legal_actions()
                     child_priors, leaf_value = self.evaluator.evaluate(sim_state, child_actions)
@@ -240,6 +275,8 @@ class MCTS:
 
                 # 3. Backpropagation
                 self._backpropagate(node, -leaf_value)
+                if temp <= 1e-6 and root.proven_value is not None:
+                    break
         else:
             vloss = self.config.virtual_loss
             sims_done = 0
@@ -262,7 +299,11 @@ class MCTS:
                         sim_state.apply_action(node.action, validate=False)
 
                     if sim_state.is_terminal:
-                        self._backpropagate(node, -terminal_value(sim_state))
+                        tv = terminal_value(sim_state)
+                        if tv != 0.0 and node.proven_value is None:
+                            node.proven_value = 1 if (-tv) > 0.0 else -1
+                            self._propagate_proven(node)
+                        self._backpropagate(node, -tv)
                         continue
 
                     # Apply virtual loss along path to encourage diversity within this batch
@@ -300,11 +341,17 @@ class MCTS:
 
         policy_pi = {a: float(p) for a, p in zip(actions, probs)}
 
-        # Select action according to temperature
+        # Select action according to temperature (respecting MCTS-Solver proven bounds when greedy)
         if temp <= 1e-6:
-            max_v = visits.max()
-            best_indices = np.flatnonzero(visits == max_v)
-            chosen_idx = int(self._rng.choice(best_indices))
+            proven_wins = [i for i, a in enumerate(actions) if root.children[a].proven_value == 1]
+            if proven_wins:
+                chosen_idx = int(self._rng.choice(proven_wins))
+            else:
+                non_losing = [i for i, a in enumerate(actions) if root.children[a].proven_value != -1]
+                pool = non_losing if non_losing else list(range(len(actions)))
+                max_v = max(visits[i] for i in pool)
+                best_indices = [i for i in pool if visits[i] == max_v]
+                chosen_idx = int(self._rng.choice(best_indices))
         else:
             scaled = np.power(visits, 1.0 / temp)
             scaled_sum = scaled.sum()
@@ -325,9 +372,19 @@ class MCTSAgent:
         evaluator: Evaluator | None = None,
         config: MCTSConfig | None = None,
         seed: int | None = None,
+        *,
+        opening_temperature: float = 0.0,
+        opening_temp_plies: int = 0,
     ) -> None:
         self.mcts = MCTS(evaluator=evaluator, config=config, seed=seed)
+        self.opening_temperature = max(0.0, float(opening_temperature))
+        self.opening_temp_plies = max(0, int(opening_temp_plies))
 
     def select_action(self, state: GameState) -> Action:
-        action, _, _ = self.mcts.search(state)
+        temp = (
+            self.opening_temperature
+            if self.opening_temperature > 0.0 and state.ply < self.opening_temp_plies
+            else None
+        )
+        action, _, _ = self.mcts.search(state, temperature=temp)
         return action

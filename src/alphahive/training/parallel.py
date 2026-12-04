@@ -32,6 +32,8 @@ class AgentSpec:
     c_puct: float = 1.5
     device: str = "cpu"
     epsilon: float = 0.05
+    opening_temperature: float = 0.4
+    opening_temp_plies: int = 4
 
     @classmethod
     def from_model(
@@ -67,6 +69,8 @@ def _build_agent(spec: AgentSpec, seed: int) -> Agent:
                 temperature=0.0,
             ),
             seed=seed,
+            opening_temperature=spec.opening_temperature,
+            opening_temp_plies=spec.opening_temp_plies,
         )
     if spec.kind == "neural":
         assert spec.gnn_config is not None and spec.state_dict is not None
@@ -82,6 +86,8 @@ def _build_agent(spec: AgentSpec, seed: int) -> Agent:
                 temperature=0.0,
             ),
             seed=seed,
+            opening_temperature=spec.opening_temperature,
+            opening_temp_plies=spec.opening_temp_plies,
         )
     raise ValueError(f"Unknown AgentSpec kind: {spec.kind}")
 

@@ -13,7 +13,12 @@ from alphahive.nn.model import GNNConfig, HiveGNN
 from alphahive.training.buffer import ReplayBuffer, TrainingSample
 from alphahive.training.selfplay import SelfPlayConfig
 from alphahive.training.status import summarize_metrics_file
-from alphahive.training.trainer import AlphaZeroTrainer, TrainConfig, save_checkpoint
+from alphahive.training.trainer import (
+    AlphaZeroTrainer,
+    TrainConfig,
+    prune_checkpoints,
+    save_checkpoint,
+)
 from alphahive.web.server import HiveVisualizerSession
 
 
@@ -161,3 +166,51 @@ class TestResumableHarness:
         assert len(t2.buffer) == len(t1.buffer)
         assert abs(t2.optimizer.param_groups[0]["lr"] - 3e-4) < 1e-8
         assert t2.scheduler.T_max == 10
+
+    def test_prune_checkpoints_keeps_recent_and_milestones(self, tmp_path: Path) -> None:
+        for i in range(1, 13):
+            (tmp_path / f"ckpt_iter_{i:04d}.pt").write_bytes(b"x")
+        (tmp_path / "best_model.pt").write_bytes(b"keep")
+        (tmp_path / "latest_state.pt").write_bytes(b"keep")
+
+        # keep_last=0 disables pruning
+        assert prune_checkpoints(tmp_path, keep_last=0, milestone_every=5) == []
+        assert len(list(tmp_path.glob("ckpt_iter_*.pt"))) == 12
+
+        deleted = prune_checkpoints(tmp_path, keep_last=3, milestone_every=5)
+        assert len(deleted) == 8
+        remaining = sorted(p.name for p in tmp_path.glob("ckpt_iter_*.pt"))
+        assert remaining == [
+            "ckpt_iter_0005.pt",
+            "ckpt_iter_0010.pt",
+            "ckpt_iter_0011.pt",
+            "ckpt_iter_0012.pt",
+        ]
+        assert (tmp_path / "best_model.pt").exists()
+        assert (tmp_path / "latest_state.pt").exists()
+
+    def test_trainer_writes_weights_only_iter_ckpts_and_prunes(self, tmp_path: Path) -> None:
+        torch.manual_seed(13)
+        trainer = AlphaZeroTrainer(
+            HiveGNN(GNNConfig(hidden_dim=24, num_layers=2)),
+            TrainConfig(
+                num_iterations=5,
+                games_per_iter=1,
+                num_workers=1,
+                train_steps_per_iter=1,
+                keep_last_checkpoints=2,
+                milestone_every=2,
+                checkpoint_dir=str(tmp_path),
+            ),
+            SelfPlayConfig(num_simulations=4, fast_simulations=2, full_search_prob=1.0, max_plies=6),
+        )
+        trainer.run()
+
+        remaining = sorted(p.name for p in tmp_path.glob("ckpt_iter_*.pt"))
+        assert remaining == ["ckpt_iter_0002.pt", "ckpt_iter_0004.pt", "ckpt_iter_0005.pt"]
+
+        iter_payload = torch.load(tmp_path / "ckpt_iter_0005.pt", map_location="cpu", weights_only=True)
+        assert "optimizer_state_dict" not in iter_payload
+
+        latest_payload = torch.load(tmp_path / "latest_state.pt", map_location="cpu", weights_only=True)
+        assert "optimizer_state_dict" in latest_payload

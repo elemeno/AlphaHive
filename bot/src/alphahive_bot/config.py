@@ -113,6 +113,9 @@ class BotConfig:
     c_puct: float = 1.5
     device: str = "auto"
     use_clock_management: bool = True
+    opening_temperature: float = 0.45
+    opening_temp_plies: int = 4
+    use_ab_verify: bool = True
     game_types: tuple[str, ...] = ("Base", "MLP")
     accept_direct: bool = True
     accept_public: bool = False

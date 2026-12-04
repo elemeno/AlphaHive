@@ -105,6 +105,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable dynamic clock-based simulation scaling and always use --sims.",
     )
+    engine_group.add_argument(
+        "--opening-temp",
+        type=float,
+        default=0.45,
+        help="Sampling temperature on opening plies for move variety (0.0 disables, default: 0.45).",
+    )
+    engine_group.add_argument(
+        "--opening-temp-plies",
+        type=int,
+        default=4,
+        help="Number of initial plies using --opening-temp before switching to greedy argmax (default: 4).",
+    )
+    engine_group.add_argument(
+        "--no-ab-verify",
+        action="store_true",
+        help="Disable post-MCTS selective top-K Alpha-Beta verification.",
+    )
 
     # Matchmaking & challenge settings
     match_group = parser.add_argument_group("matchmaking")
@@ -292,6 +309,9 @@ def _build_config(args: argparse.Namespace) -> BotConfig:
         c_puct=args.c_puct,
         device=args.device,
         use_clock_management=not args.no_clock_management,
+        opening_temperature=args.opening_temp,
+        opening_temp_plies=args.opening_temp_plies,
+        use_ab_verify=not args.no_ab_verify,
         game_types=game_types,
         accept_direct=args.accept_direct,
         accept_public=args.accept_public,
@@ -333,6 +353,9 @@ async def _run_bot(config: BotConfig) -> None:
         max_move_time_s=config.max_move_time_s,
         c_puct=config.c_puct,
         use_clock_management=config.use_clock_management,
+        opening_temperature=config.opening_temperature,
+        opening_temp_plies=config.opening_temp_plies,
+        use_ab_verify=config.use_ab_verify,
     )
     runner = BotRunner(config, engine)
 

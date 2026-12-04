@@ -7,6 +7,7 @@ Intentionally imports only from ``alphahive.core.*``, ``alphahive.mcts.*``,
 from __future__ import annotations
 
 import logging
+import random
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -51,6 +52,15 @@ def _is_win_for(result: GameResult, color: Color) -> bool:
         (color is Color.WHITE and result is GameResult.WHITE_WINS)
         or (color is Color.BLACK and result is GameResult.BLACK_WINS)
     )
+
+
+def _causes_repetition_draw(state: GameState, action: Action) -> bool:
+    """Return True if playing ``action`` immediately triggers a 3-fold repetition draw."""
+    nxt = state.clone()
+    nxt.apply_action(action, validate=False)
+    if nxt.result() is not GameResult.DRAW:
+        return False
+    return nxt.position_counts.get(nxt.zobrist_hash(), 0) >= 3
 
 
 def _allows_opponent_mate_in_1(state: GameState, action: Action, me: Color) -> bool:
@@ -319,6 +329,13 @@ class AlphaHiveEngine:
         max_move_time_s: float = _DEFAULT_MAX_MOVE_TIME_S,
         c_puct: float = 1.5,
         use_clock_management: bool = True,
+        opening_temperature: float = 0.45,
+        opening_temp_plies: int = 4,
+        use_ab_verify: bool = True,
+        ab_top_k: int = 5,
+        ab_reply_k: int = 4,
+        ab_time_cap_s: float = 1.2,
+        rng_seed: int | None = None,
         checkpoint_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.device: torch.device = resolve_device(device)
@@ -330,6 +347,13 @@ class AlphaHiveEngine:
         self.max_move_time_s: float = max(0.5, float(max_move_time_s))
         self.c_puct: float = float(c_puct)
         self.use_clock_management: bool = bool(use_clock_management)
+        self.opening_temperature: float = max(0.0, float(opening_temperature))
+        self.opening_temp_plies: int = max(0, int(opening_temp_plies))
+        self.use_ab_verify: bool = bool(use_ab_verify)
+        self.ab_top_k: int = max(2, int(ab_top_k))
+        self.ab_reply_k: int = max(1, int(ab_reply_k))
+        self.ab_time_cap_s: float = max(0.1, float(ab_time_cap_s))
+        self._rng: random.Random = random.Random(rng_seed)
         self.checkpoint_metadata: dict[str, Any] = dict(checkpoint_metadata or {})
 
         self.evaluator = NeuralEvaluator(self.model, device=self.device)
@@ -454,8 +478,10 @@ class AlphaHiveEngine:
         root: MCTSNode,
         default_action: Action,
         allowed_actions: set[Action] | None,
+        *,
+        ply: int = 0,
     ) -> Action:
-        """Select final action, restricting to ``allowed_actions`` if set and breaking ties by Q-value."""
+        """Select final action, with optional Q-guarded opening temperature sampling."""
         candidates = [
             (act, child)
             for act, child in root.children.items()
@@ -463,6 +489,14 @@ class AlphaHiveEngine:
         ]
         if not candidates:
             return default_action
+
+        # MCTS-Solver proven bounds: immediately take any proven win, and avoid proven losses.
+        proven_wins = [(act, child) for act, child in candidates if child.proven_value == 1]
+        if proven_wins:
+            return max(proven_wins, key=lambda item: (item[1].visit_count, item[1].q_value))[0]
+        non_losing = [(act, child) for act, child in candidates if child.proven_value != -1]
+        if non_losing:
+            candidates = non_losing
 
         # Prefer highest visit count; if a move has a clearly higher Q among top-visited moves
         # (e.g. proven win Q >= 0.99 vs shuffling), prefer the higher Q.
@@ -475,8 +509,218 @@ class AlphaHiveEngine:
                 item[1].q_value,
             ),
         )
-        del best_child
+
+        # Sample among strong opening moves when ply < opening_temp_plies to avoid repeating
+        # identical deterministic lines against other bots, while guarding against blunders.
+        if (
+            self.opening_temperature > 1e-6
+            and ply < self.opening_temp_plies
+            and max_visits > 0
+            and len(candidates) > 1
+        ):
+            min_visits = max(1, int(max_visits * 0.15))
+            min_q = best_child.q_value - 0.10
+            pool = [
+                (act, child)
+                for act, child in candidates
+                if child.visit_count >= min_visits and child.q_value >= min_q
+            ]
+            if len(pool) > 1:
+                inv_temp = 1.0 / self.opening_temperature
+                # Normalize visits before exponentiation to avoid float overflow for small temps.
+                weights = [(child.visit_count / max_visits) ** inv_temp for _, child in pool]
+                if sum(weights) > 0.0:
+                    return self._rng.choices([act for act, _ in pool], weights=weights, k=1)[0]
+
         return best_act
+
+    def _select_critical_replies(
+        self,
+        opp_state: GameState,
+        opp_legal: list[Action],
+        opp_priors: dict[Action, float],
+        my_color: Color,
+    ) -> list[Action]:
+        """Select opponent's top policy replies plus forcing Queen-climb / Pillbug-warp threats."""
+        ordered_by_prior = sorted(opp_legal, key=lambda a: opp_priors.get(a, 0.0), reverse=True)
+        selected: list[Action] = []
+        seen: set[Action] = set()
+
+        my_q = opp_state.queen_coords[my_color]
+        # 1. Always include direct climbs onto our Queen (Beetle/Mosquito cover threats)
+        #    and opponent Pillbug warps of our pieces.
+        for act in ordered_by_prior:
+            if len(selected) >= self.ab_reply_k + 2:
+                break
+            is_q_climb = my_q is not None and act.target == my_q
+            is_pb_warp = False
+            if act.source is not None:
+                src_node = opp_state.graph.nodes.get(act.source)
+                if src_node is not None and src_node.top_piece is not None:
+                    is_pb_warp = src_node.top_piece.color is my_color
+            if is_q_climb or is_pb_warp:
+                selected.append(act)
+                seen.add(act)
+
+        # 2. Fill with top neural policy replies up to ab_reply_k + 2 total.
+        limit = max(self.ab_reply_k, len(selected))
+        limit = min(limit, self.ab_reply_k + 2)
+        for act in ordered_by_prior:
+            if len(selected) >= limit:
+                break
+            if act not in seen:
+                selected.append(act)
+                seen.add(act)
+        return selected
+
+    def _ab_verify_candidates(
+        self,
+        state: GameState,
+        root: MCTSNode,
+        mcts_action: Action,
+        safe_set: set[Action] | None,
+        *,
+        time_cap_s: float,
+        game_id: str | None = None,
+    ) -> Action:
+        """Run selective 2-ply policy-pruned Alpha-Beta over top-K MCTS moves to catch sharp refutations."""
+        ranked = sorted(
+            (
+                (act, child)
+                for act, child in root.children.items()
+                if (safe_set is None or act in safe_set) and child.proven_value != -1
+            ),
+            key=lambda item: (item[1].visit_count, item[1].q_value),
+            reverse=True,
+        )
+        if len(ranked) < 2:
+            return mcts_action
+
+        mcts_child = root.children.get(mcts_action)
+        if mcts_child is None or mcts_child.proven_value == 1:
+            return mcts_action
+
+        # Ensure MCTS's chosen move is evaluated first to establish alpha for pruning.
+        top_cands: list[tuple[Action, MCTSNode]] = [(mcts_action, mcts_child)]
+        for act, child in ranked:
+            if act != mcts_action:
+                top_cands.append((act, child))
+            if len(top_cands) >= self.ab_top_k:
+                break
+
+        me = state.current_player
+        deadline = time.perf_counter() + time_cap_s
+        ab_scores: dict[Action, float] = {}
+        refutations: dict[Action, Action | None] = {}
+        alpha = -2.0
+
+        for cand_act, _cand_child in top_cands:
+            if time.perf_counter() >= deadline:
+                break
+            s1 = state.clone()
+            s1.apply_action(cand_act, validate=False)
+            if s1.is_terminal:
+                res = s1.result()
+                score = 1.0 if _is_win_for(res, me) else (-1.0 if _is_win_for(res, me.opponent) else 0.0)
+                ab_scores[cand_act] = score
+                refutations[cand_act] = None
+                if score > alpha:
+                    alpha = score
+                continue
+
+            opp_legal = s1.legal_actions()
+            if not opp_legal:
+                ab_scores[cand_act] = 0.0
+                refutations[cand_act] = None
+                continue
+
+            # Immediate opponent Mate-in-1 check
+            opp_win = _find_immediate_win(s1, opp_legal)
+            if opp_win is not None:
+                ab_scores[cand_act] = -1.0
+                refutations[cand_act] = opp_win
+                continue
+
+            opp_priors, _ = self.evaluator.evaluate(s1, opp_legal)
+            replies = self._select_critical_replies(s1, opp_legal, opp_priors, me)
+
+            worst_for_us = 2.0
+            worst_reply: Action | None = None
+            pruned = False
+            for opp_act in replies:
+                if time.perf_counter() >= deadline:
+                    pruned = True
+                    break
+                s2 = s1.clone()
+                s2.apply_action(opp_act, validate=False)
+                if s2.is_terminal:
+                    res2 = s2.result()
+                    my_val = 1.0 if _is_win_for(res2, me) else (-1.0 if _is_win_for(res2, me.opponent) else 0.0)
+                else:
+                    s2_legal = s2.legal_actions()
+                    if _find_immediate_win(s2, s2_legal) is not None:
+                        my_val = 0.99
+                    else:
+                        _, my_val = self.evaluator.evaluate(s2, s2_legal)
+
+                if my_val < worst_for_us:
+                    worst_for_us = my_val
+                    worst_reply = opp_act
+                # Alpha-beta cutoff: opponent already has a reply worse than our best guaranteed move.
+                if worst_for_us <= alpha:
+                    break
+
+            if not pruned or worst_for_us <= alpha:
+                ab_scores[cand_act] = worst_for_us
+                refutations[cand_act] = worst_reply
+                if worst_for_us > alpha:
+                    alpha = worst_for_us
+
+        if mcts_action not in ab_scores or len(ab_scores) < 2:
+            return mcts_action
+
+        mcts_ab = ab_scores[mcts_action]
+        mcts_q = float(mcts_child.q_value)
+        # Strict refutation veto: only consider switching if 2-ply minimax actually refutes
+        # MCTS's pick relative to its own MCTS Q (prevents shallow 2-ply optimism mirages
+        # from overriding deeper MCTS search).
+        if mcts_ab > mcts_q - 0.25:
+            return mcts_action
+
+        mcts_visits = max(1, mcts_child.visit_count)
+        min_alt_visits = max(3, int(0.10 * mcts_visits))
+        min_alt_q = mcts_q - 0.10
+
+        best_alt: Action | None = None
+        best_alt_ab = mcts_ab
+        for act, child in top_cands[1:]:
+            if act not in ab_scores:
+                continue
+            if child.visit_count < min_alt_visits and mcts_ab > -0.50:
+                continue
+            if child.q_value < min_alt_q and mcts_ab > -0.50:
+                continue
+            if ab_scores[act] > best_alt_ab:
+                best_alt_ab = ab_scores[act]
+                best_alt = act
+
+        if best_alt is None or (best_alt_ab - mcts_ab) < 0.25:
+            return mcts_action
+
+        alt_child = root.children[best_alt]
+        logger.info(
+            "Tactical [%s]: AB-verify rejected %s (mctsQ=%+.3f, ab=%+.3f, reply=%s), "
+            "switching to %s (mctsQ=%+.3f, ab=%+.3f)",
+            game_id or "-",
+            mcts_action,
+            mcts_q,
+            mcts_ab,
+            refutations.get(mcts_action),
+            best_alt,
+            alt_child.q_value,
+            best_alt_ab,
+        )
+        return best_alt
 
     def choose_move(
         self,
@@ -636,7 +880,24 @@ class AlphaHiveEngine:
 
                 target = root.visit_count + _CHUNK_SIMS
 
-        action = self._select_final_action(root, action, safe_set)
+        action = self._select_final_action(root, action, safe_set, ply=state.ply)
+
+        # 4b. Selective policy-pruned 2-ply Alpha-Beta verification on top-K MCTS moves (mid/endgame).
+        if (
+            self.use_ab_verify
+            and state.ply >= max(4, self.opening_temp_plies)
+            and len(root.children) > 1
+            and (time_left_s is None or time_left_s >= 15.0)
+        ):
+            ab_cap = min(self.ab_time_cap_s, 0.55) if (time_left_s is not None and time_left_s < 40.0) else self.ab_time_cap_s
+            action = self._ab_verify_candidates(
+                state,
+                root,
+                action,
+                safe_set,
+                time_cap_s=ab_cap,
+                game_id=game_id,
+            )
 
         # 5. Post-MCTS Avoid-Mate-in-2 verification when our Queen is threatened (>=4 neighbors).
         if my_q_nbs >= 4 and len(root.children) > 1:
@@ -681,6 +942,42 @@ class AlphaHiveEngine:
                         len(rejected),
                         action,
                     )
+
+        # 6. Avoid accidental 3-fold repetition draw when we believe we are winning.
+        chosen_node = root.children.get(action)
+        chosen_q = float(chosen_node.q_value) if chosen_node is not None else 0.0
+        if chosen_q > 0.10 and _causes_repetition_draw(state, action) and len(root.children) > 1:
+            me = state.current_player
+            ranked_alt = sorted(
+                (
+                    (act, child)
+                    for act, child in root.children.items()
+                    if act != action and (safe_set is None or act in safe_set)
+                ),
+                key=lambda item: (item[1].visit_count, item[1].q_value),
+                reverse=True,
+            )
+            rep_deadline = time.perf_counter() + 0.20
+            for alt_act, alt_child in ranked_alt[:10]:
+                if alt_child.q_value <= 0.0:
+                    continue
+                if _causes_repetition_draw(state, alt_act):
+                    continue
+                if my_q_nbs >= 4 and _allows_opponent_mate_in_2(
+                    state, alt_act, me, deadline=rep_deadline
+                ) is not None:
+                    continue
+                logger.info(
+                    "Tactical [%s]: avoided 3-fold repetition draw on winning move %s (Q=%+.3f), "
+                    "switching to %s (Q=%+.3f)",
+                    game_id or "-",
+                    action,
+                    chosen_q,
+                    alt_act,
+                    alt_child.q_value,
+                )
+                action = alt_act
+                break
 
         elapsed_s = time.perf_counter() - start
 

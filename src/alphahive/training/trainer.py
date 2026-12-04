@@ -5,9 +5,10 @@ from __future__ import annotations
 import copy
 import os
 import random
+import re
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,17 +53,20 @@ class TrainConfig:
     value_loss_weight: float = 1.0
     use_symmetry_augmentation: bool = True
     arena_games: int = 0
-    arena_sims: int = 25
+    arena_sims: int = 35
     arena_win_threshold: float = 0.55
     benchmark_every: int = 0
     benchmark_games: int = 4
-    benchmark_sims: int = 20
+    benchmark_sims: int = 50
     benchmark_mcts_games: int = 0
     benchmark_mcts_sims: int = 40
     milestone_checkpoint: str | None = None
     milestone_games: int = 6
+    sparring_stop_threshold: float | None = 0.70
     target_vs_heuristic: float | None = None
     save_buffer_every: int = 1
+    keep_last_checkpoints: int = 5  # Rolling window of recent ckpt_iter_*.pt to keep (<=0 = keep all)
+    milestone_every: int = 100      # Permanently retain ckpt_iter_*.pt every N iters (0 = none)
     train_device: str | None = None
     checkpoint_dir: str | None = None
     seed: int = 42
@@ -189,6 +193,45 @@ def _gnn_config_from_dict(
     return GNNConfig(**d)
 
 
+_CKPT_ITER_RE = re.compile(r"^ckpt_iter_(\d+)\.pt$")
+
+
+def prune_checkpoints(
+    checkpoint_dir: str | Path,
+    *,
+    keep_last: int = 5,
+    milestone_every: int = 100,
+) -> list[Path]:
+    """Delete old ``ckpt_iter_*.pt`` files outside the rolling window and milestone cadence.
+
+    Leaves ``best_model.pt``, ``latest_state.pt``, ``replay_buffer.pkl``, and any
+    non-matching files untouched. When ``keep_last <= 0``, no files are deleted.
+    """
+    if keep_last <= 0:
+        return []
+    ckpt_dir = Path(checkpoint_dir)
+    if not ckpt_dir.exists():
+        return []
+
+    matched: list[tuple[int, Path]] = []
+    for path in ckpt_dir.iterdir():
+        m = _CKPT_ITER_RE.match(path.name)
+        if m and path.is_file():
+            matched.append((int(m.group(1)), path))
+
+    matched.sort(key=lambda item: item[0])
+    recent_iters = {it for it, _ in matched[-keep_last:]}
+
+    deleted: list[Path] = []
+    for it, path in matched:
+        is_milestone = milestone_every > 0 and it % milestone_every == 0
+        if is_milestone or it in recent_iters:
+            continue
+        path.unlink(missing_ok=True)
+        deleted.append(path)
+    return deleted
+
+
 def load_checkpoint(
     path: str | Path,
     device: torch.device | str = "cpu",
@@ -236,6 +279,8 @@ class AlphaZeroTrainer:
         self.iteration = 0
         self.total_games_played = 0
         self._stop_requested = False
+        self._sparring_disabled = False
+        self._sparring_threshold_hits = 0
         self._milestone_model: HiveGNN | None = None
         self._milestone_label: str | None = None
         if self.train_config.milestone_checkpoint is not None:
@@ -383,12 +428,17 @@ class AlphaZeroTrainer:
 
         sp_source = self.best_model if self.train_config.arena_games > 0 else self.model
         base_seed = self.train_config.seed + self.iteration * 10_000
+        iter_sp_cfg = (
+            replace(self.selfplay_config, sparring_prob=0.0)
+            if self._sparring_disabled and self.selfplay_config.sparring_prob > 0.0
+            else self.selfplay_config
+        )
 
         if gpu_pool is not None:
             samples, results, plies_list = gpu_pool.generate(
                 sp_source,
                 num_games=self.train_config.games_per_iter,
-                config=self.selfplay_config,
+                config=iter_sp_cfg,
                 device=self.train_device,
                 base_seed=base_seed,
             )
@@ -396,7 +446,7 @@ class AlphaZeroTrainer:
             samples, results, plies_list = pool.generate(
                 sp_source,
                 num_games=self.train_config.games_per_iter,
-                config=self.selfplay_config,
+                config=iter_sp_cfg,
                 base_seed=base_seed,
             )
         else:
@@ -404,7 +454,7 @@ class AlphaZeroTrainer:
                 samples, results, plies_list = temp_pool.generate(
                     sp_source,
                     num_games=self.train_config.games_per_iter,
-                    config=self.selfplay_config,
+                    config=iter_sp_cfg,
                     base_seed=base_seed,
                 )
 
@@ -489,6 +539,25 @@ class AlphaZeroTrainer:
                 num_workers=self.train_config.num_workers,
                 pool=pool,
             )
+            if (
+                not self._sparring_disabled
+                and self.selfplay_config.sparring_checkpoint is not None
+                and self.selfplay_config.sparring_prob > 0.0
+                and self.train_config.sparring_stop_threshold is not None
+                and benchmark_result.vs_milestone_score is not None
+            ):
+                if benchmark_result.vs_milestone_score >= self.train_config.sparring_stop_threshold:
+                    self._sparring_threshold_hits += 1
+                    if self._sparring_threshold_hits >= 2:
+                        self._sparring_disabled = True
+                        print(
+                            f"Sparring auto-disabled at iter {self.iteration}: "
+                            f"vsMilestone={benchmark_result.vs_milestone_score * 100:.0f}% "
+                            f">= {self.train_config.sparring_stop_threshold * 100:.0f}% (2 consecutive)",
+                            flush=True,
+                        )
+                else:
+                    self._sparring_threshold_hits = 0
 
         elapsed = time.perf_counter() - t0
         metrics = IterationMetrics(
@@ -517,13 +586,17 @@ class AlphaZeroTrainer:
             save_checkpoint(
                 ckpt_path,
                 self.model,
-                self.optimizer,
                 iteration=self.iteration,
                 metadata={
                     "buffer_size": len(self.buffer),
                     "total_games_played": self.total_games_played,
                     "avg_loss": metrics.avg_loss,
                 },
+            )
+            prune_checkpoints(
+                ckpt_dir,
+                keep_last=self.train_config.keep_last_checkpoints,
+                milestone_every=self.train_config.milestone_every,
             )
             if arena_result is None or arena_result.promoted:
                 save_checkpoint(

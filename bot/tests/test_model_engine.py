@@ -114,6 +114,8 @@ def test_bot_config_defaults(tmp_path: Path) -> None:
     assert cfg.game_types == ("Base", "MLP")
     assert cfg.accept_direct is True
     assert cfg.accept_public is False
+    assert cfg.opening_temperature == pytest.approx(0.45)
+    assert cfg.opening_temp_plies == 4
 
 
 def test_resolve_device() -> None:
@@ -363,3 +365,182 @@ def test_avoid_mate_in_1_and_mate_in_2_helpers() -> None:
     assert any(_allows_opponent_mate_in_1(st, a, Color.WHITE) for a in legal)
     # Sanity check _find_forced_mate_in_2 returns None cleanly when opponent Queen isn't at >=4/6
     assert _find_forced_mate_in_2(st, legal, time_cap_s=0.1) is None
+
+
+def test_causes_repetition_draw_detection() -> None:
+    from alphahive.core.types import GameConfig
+    from alphahive_bot.model_engine import _causes_repetition_draw
+
+    st = GameState(GameConfig())
+    a0 = st.legal_actions()[0]
+    assert _causes_repetition_draw(st, a0) is False
+
+    # Simulate the exact position after a0 having already occurred twice
+    nxt = st.clone()
+    nxt.apply_action(a0, validate=False)
+    st.position_counts[nxt.zobrist_hash()] = 2
+    assert _causes_repetition_draw(st, a0) is True
+
+
+def test_opening_temperature_sampling_and_guards() -> None:
+    from alphahive.core.types import Action, Color, PieceType
+    from alphahive.mcts.search import MCTSNode
+
+    cfg = GNNConfig(hidden_dim=16, num_layers=1)
+    model = HiveGNN(cfg)
+    engine = AlphaHiveEngine(
+        model=model,
+        device="cpu",
+        sims=10,
+        opening_temperature=0.5,
+        opening_temp_plies=4,
+        rng_seed=42,
+    )
+
+    a_best = Action.place(PieceType.ANT, (0, 0))
+    a_close = Action.place(PieceType.MOSQUITO, (0, 0))
+    a_bad_q = Action.place(PieceType.SPIDER, (0, 0))
+    a_low_v = Action.place(PieceType.BEETLE, (0, 0))
+
+    root = MCTSNode(player=Color.WHITE)
+    for act, visits, q_val in (
+        (a_best, 100, 0.25),
+        (a_close, 80, 0.22),
+        (a_bad_q, 70, 0.05),   # Q gap = 0.20 > 0.10 -> excluded
+        (a_low_v, 10, 0.24),   # visits < 15% of 100 -> excluded
+    ):
+        child = MCTSNode(player=Color.BLACK, parent=root, action=act)
+        child.visit_count = visits
+        child.value_sum = q_val * visits
+        root.children[act] = child
+
+    # On ply < 4: samples between a_best and a_close, never picking a_bad_q or a_low_v
+    picks_opening = {engine._select_final_action(root, a_best, None, ply=0) for _ in range(40)}
+    assert picks_opening == {a_best, a_close}
+
+    # On ply >= 4: strictly greedy argmax (a_best)
+    picks_midgame = {engine._select_final_action(root, a_best, None, ply=4) for _ in range(20)}
+    assert picks_midgame == {a_best}
+
+    # With opening_temperature=0.0: strictly greedy even on ply 0
+    det_engine = AlphaHiveEngine(
+        model=model,
+        device="cpu",
+        sims=10,
+        opening_temperature=0.0,
+        opening_temp_plies=4,
+        rng_seed=42,
+    )
+    picks_det = {det_engine._select_final_action(root, a_best, None, ply=0) for _ in range(20)}
+    assert picks_det == {a_best}
+
+
+def test_mcts_solver_proven_bounds_and_propagation() -> None:
+    from alphahive.core.types import Action, Color, PieceType
+    from alphahive.mcts.search import MCTS, MCTSNode
+
+    cfg = GNNConfig(hidden_dim=16, num_layers=1)
+    model = HiveGNN(cfg)
+    engine = AlphaHiveEngine(model=model, device="cpu", sims=10, opening_temperature=0.0)
+
+    a_high_visits = Action.place(PieceType.ANT, (0, 0))
+    a_proven_win = Action.place(PieceType.BEETLE, (0, 0))
+    a_proven_loss = Action.place(PieceType.SPIDER, (0, 0))
+
+    root = MCTSNode(player=Color.WHITE)
+    for act, visits, q_val, pv in (
+        (a_high_visits, 200, 0.40, None),
+        (a_proven_win, 5, 0.80, 1),
+        (a_proven_loss, 500, 0.10, -1),
+    ):
+        c = MCTSNode(player=Color.BLACK, parent=root, action=act)
+        c.visit_count = visits
+        c.value_sum = q_val * visits
+        c.proven_value = pv
+        root.children[act] = c
+
+    # Proven win beats higher-visit moves immediately
+    assert engine._select_final_action(root, a_high_visits, None, ply=10) == a_proven_win
+
+    # Without proven win, proven loss is excluded even with 500 visits
+    root.children[a_proven_win].proven_value = None
+    root.children[a_proven_win].visit_count = 1
+    assert engine._select_final_action(root, a_proven_loss, None, ply=10) == a_high_visits
+
+    # Propagation: if all children of a node are proven -1, parent becomes proven +1 for grandparent
+    grand = MCTSNode(player=Color.WHITE)
+    parent = MCTSNode(player=Color.BLACK, parent=grand, action=a_high_visits)
+    parent.is_expanded = True
+    c1 = MCTSNode(player=Color.WHITE, parent=parent, action=a_proven_win)
+    c2 = MCTSNode(player=Color.WHITE, parent=parent, action=a_proven_loss)
+    c1.proven_value = -1
+    c2.proven_value = -1
+    parent.children = {a_proven_win: c1, a_proven_loss: c2}
+    grand.children = {a_high_visits: parent}
+    MCTS._propagate_proven(c2)
+    assert parent.proven_value == 1
+    assert grand.proven_value == -1
+
+
+def test_ab_verify_switches_away_from_refuted_mcts_move() -> None:
+    from alphahive.core.types import Color
+    from alphahive.mcts.search import MCTSNode
+
+    cfg = GNNConfig(hidden_dim=16, num_layers=1)
+    model = HiveGNN(cfg)
+    engine = AlphaHiveEngine(
+        model=model,
+        device="cpu",
+        sims=10,
+        use_ab_verify=True,
+        ab_top_k=3,
+        ab_reply_k=2,
+        ab_time_cap_s=2.0,
+    )
+
+    st = GameState(GameConfig())
+    legal = st.legal_actions()
+    bad_act, good_act = legal[0], legal[1]
+
+    # Build a synthetic root where bad_act has more MCTS visits and higher mean Q
+    root = MCTSNode(player=Color.WHITE)
+    c_bad = MCTSNode(player=Color.BLACK, parent=root, action=bad_act)
+    c_bad.visit_count = 100
+    c_bad.value_sum = 50.0  # mean Q = +0.50
+    c_good = MCTSNode(player=Color.BLACK, parent=root, action=good_act)
+    c_good.visit_count = 60
+    c_good.value_sum = 18.0  # mean Q = +0.30
+    root.children = {bad_act: c_bad, good_act: c_good}
+
+    # Stub evaluator: positions reached via bad_act get refuted (-0.75); via good_act stay +0.25.
+    bad_hash_after = st.clone()
+    bad_hash_after.apply_action(bad_act, validate=False)
+    bad_child_hashes = set()
+    for r in bad_hash_after.legal_actions()[:5]:
+        s2 = bad_hash_after.clone()
+        s2.apply_action(r, validate=False)
+        bad_child_hashes.add(s2.zobrist_hash())
+
+    class _StubEval:
+        def evaluate(self, s, acts):
+            priors = {a: 1.0 / len(acts) for a in acts}
+            val = -0.75 if s.zobrist_hash() in bad_child_hashes else 0.25
+            return priors, val
+
+    engine.evaluator = _StubEval()  # type: ignore[assignment]
+    picked = engine._ab_verify_candidates(st, root, bad_act, None, time_cap_s=2.0, game_id="test-ab")
+    assert picked == good_act
+
+    # Non-refuted MCTS pick (ab=-0.05 vs mctsQ=+0.05) must NOT be overridden by a shallow 2-ply mirage (+0.85)
+    c_bad.value_sum = 5.0    # mctsQ = +0.05
+    c_good.value_sum = -12.0  # mctsQ = -0.20 (deeper MCTS knows it's worse)
+
+    class _MirageEval:
+        def evaluate(self, s, acts):
+            priors = {a: 1.0 / len(acts) for a in acts}
+            val = -0.05 if s.zobrist_hash() in bad_child_hashes else 0.85
+            return priors, val
+
+    engine.evaluator = _MirageEval()  # type: ignore[assignment]
+    picked2 = engine._ab_verify_candidates(st, root, bad_act, None, time_cap_s=2.0, game_id="test-ab-mirage")
+    assert picked2 == bad_act

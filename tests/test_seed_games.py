@@ -113,6 +113,78 @@ def test_sample_seed_state_and_seeded_selfplay(tmp_path: Path) -> None:
     assert plies >= state.ply
 
 
+def test_sharp_position_detection_and_tempo_discount() -> None:
+    from alphahive.core.state import GameState
+    from alphahive.core.types import Color, Direction, Piece, PieceType
+    from alphahive.training.selfplay import _is_sharp_position
+
+    # Fresh board is not sharp
+    st = GameState(GameConfig.from_expansions("mlp"))
+    assert _is_sharp_position(st) is False
+
+    # Place White Queen and an adjacent uncovered Pillbug -> sharp!
+    st.graph.push_piece((0, 0), Piece(Color.WHITE, PieceType.QUEEN, 1))
+    st.queen_coords[Color.WHITE] = (0, 0)
+    st.queens_placed[Color.WHITE] = True
+    st.graph.push_piece(Direction.E.step((0, 0)), Piece(Color.WHITE, PieceType.PILLBUG, 1))
+    assert _is_sharp_position(st) is True
+
+    # Run a short discounted self-play game and verify value_discount scales targets cleanly
+    model = HiveGNN(GNNConfig(hidden_dim=16, num_layers=1))
+    samples, _, _ = run_self_play_game(
+        model,
+        config=SelfPlayConfig(
+            num_simulations=4,
+            fast_simulations=2,
+            full_search_prob=1.0,
+            sharp_full_search_prob=1.0,
+            sharp_simulations=6,
+            value_discount=0.95,
+            max_plies=12,
+            expansions="mlp",
+        ),
+        seed=99,
+    )
+    assert len(samples) > 0
+    assert all(-1.0 <= s.value_target <= 1.0 for s in samples)
+
+
+def test_weakness_seed_mining_includes_beetle_on_queen_and_pillbug_warp(tmp_path: Path) -> None:
+    log_path = tmp_path / "online_games.jsonl"
+    history = [
+        ["wM", ""],
+        ["bP", "wM-"],
+        ["wA1", "-wM"],
+        ["bQ", "bP-"],
+        ["wQ", "-wA1"],
+        ["bA1", "bQ-"],
+        ["wB1", "wM/"],
+        ["bB1", "bQ/"],
+        ["wB1", "bQ"],     # ply 8: White Beetle climbs onto Black Queen -> seed ply 10!
+        ["wA1", "bP\\"],   # ply 9: Black Pillbug warps White Ant -> seed plies 8 and 6!
+        ["wL", "-wQ"],
+        ["bL", "bA1-"],
+        ["wG1", "/wQ"],
+        ["bG1", "bL-"],
+    ]
+    rec = {
+        "game_id": "weakness-1",
+        "game_type": "MLP",
+        "tournament_queen_rule": True,
+        "conclusion": "Board",
+        "bot_result": "loss",
+        "bot_color": "White",
+        "history": history,
+        "bot_moves": [],
+    }
+    log_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    cands = load_seed_candidates(log_path, GameConfig.from_expansions("mlp"), losses_only=True)
+    assert len(cands) == 1
+    assert 10 in cands[0].candidate_plies  # Beetle-on-Queen follow-up turn
+    assert 8 in cands[0].candidate_plies   # 1 ply before opponent Pillbug warp
+    assert 6 in cands[0].candidate_plies   # 3 plies before opponent Pillbug warp
+
+
 def test_endgame_seeding_filters_stage_rating_and_evaluates(tmp_path: Path) -> None:
     from alphahive.training.endgame_eval import evaluate_checkpoint_endgames
 

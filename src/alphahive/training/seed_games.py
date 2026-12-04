@@ -170,6 +170,33 @@ def _choose_candidate_plies(
         if 4 <= p <= n - 2:
             plies.add(p)
 
+    # 3. Mine Beetle-on-Queen moments & opponent Pillbug warp streaks
+    bot_color = str(record.get("bot_color") or "")
+    bot_ch = "w" if bot_color == "White" else ("b" if bot_color == "Black" else "")
+    opp_q = "bQ" if bot_ch == "w" else ("wQ" if bot_ch == "b" else "")
+
+    for idx, entry in enumerate(history):
+        if not isinstance(entry, (list, tuple)) or len(entry) < 1:
+            continue
+        piece_tok = str(entry[0]).strip()
+        pos_tok = str(entry[1]).strip() if len(entry) > 1 else ""
+        if not piece_tok or piece_tok.lower() == "pass":
+            continue
+        mover_ch = "w" if idx % 2 == 0 else "b"
+
+        # Opponent Pillbug warped one of our pieces -> seed 1 and 3 plies before the warp
+        if bot_ch and mover_ch != bot_ch and piece_tok[0] == bot_ch:
+            for offset in (-1, -3):
+                p = idx + offset
+                if 4 <= p <= n - 2:
+                    plies.add(p)
+
+        # Our Beetle/Mosquito just climbed onto opponent's Queen -> seed our next turn (staying on Queen!)
+        if bot_ch and mover_ch == bot_ch and opp_q and pos_tok == opp_q:
+            p = idx + 2
+            if 4 <= p <= n - 2:
+                plies.add(p)
+
     return tuple(sorted(plies))
 
 

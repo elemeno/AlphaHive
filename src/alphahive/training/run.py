@@ -80,11 +80,41 @@ def main() -> None:
         default=0.25,
         help="Probability of full search (KataGo playout cap randomization; 1.0 disables)",
     )
+    parser.add_argument(
+        "--sharp-full-search-prob",
+        type=float,
+        default=None,
+        help="Override full-search probability on sharp turns (4/6+ Queen, covered Queen, or Pillbug by Queen)",
+    )
+    parser.add_argument(
+        "--sharp-sims",
+        type=int,
+        default=None,
+        help="Full-search MCTS sims on sharp turns when --sharp-full-search-prob is set (default: --sims)",
+    )
+    parser.add_argument(
+        "--value-discount",
+        type=float,
+        default=1.0,
+        help="Per-ply tempo discount on value targets (e.g. 0.995 rewards faster wins & longer defense; 1.0 disables)",
+    )
     parser.add_argument("--max-plies", type=int, default=200)
     parser.add_argument("--train-steps", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--buffer-capacity", type=int, default=50_000, help="Replay buffer max samples (default: 50000)")
     parser.add_argument("--save-buffer-every", type=int, default=1, help="Save replay_buffer.pkl every N iters (always saved on stop)")
+    parser.add_argument(
+        "--keep-last-ckpts",
+        type=int,
+        default=5,
+        help="Rolling window of recent ckpt_iter_*.pt files to keep (0 = keep all; default: 5)",
+    )
+    parser.add_argument(
+        "--milestone-every",
+        type=int,
+        default=100,
+        help="Permanently keep ckpt_iter_*.pt every N iterations (0 = none; default: 100)",
+    )
     parser.add_argument("--value-loss-weight", type=float, default=1.0, help="Weight on value MSE loss (default: 1.0)")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--min-lr", type=float, default=1e-4)
@@ -103,12 +133,32 @@ def main() -> None:
     )
     parser.add_argument("--num-heads", type=int, default=4, help="Attention heads when --global-attention is set")
     parser.add_argument("--arena-games", type=int, default=0, help="Arena games per iter (0=disabled)")
+    parser.add_argument("--arena-sims", type=int, default=35, help="MCTS simulations per move in arena matches (default: 35)")
     parser.add_argument("--benchmark-every", type=int, default=5, help="Benchmark vs baselines every N iters (0=off)")
     parser.add_argument("--benchmark-games", type=int, default=6, help="Games vs Random & Heuristic per benchmark")
+    parser.add_argument("--benchmark-sims", type=int, default=50, help="MCTS simulations per move in benchmark & milestone matches (default: 50)")
     parser.add_argument("--benchmark-mcts-games", type=int, default=0, help="Games vs MCTS-Heuristic per benchmark")
     parser.add_argument("--benchmark-mcts-sims", type=int, default=40, help="Sims for MCTS-Heuristic opponent")
     parser.add_argument("--milestone-checkpoint", type=str, default=None, help="Frozen milestone .pt to benchmark against")
     parser.add_argument("--milestone-games", type=int, default=6, help="Games vs milestone checkpoint per benchmark")
+    parser.add_argument(
+        "--sparring-checkpoint",
+        type=str,
+        default=None,
+        help="Frozen .pt opponent checkpoint to play against during a fraction of self-play games",
+    )
+    parser.add_argument(
+        "--sparring-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of self-play games played against --sparring-checkpoint (e.g. 0.25)",
+    )
+    parser.add_argument(
+        "--sparring-stop-threshold",
+        type=float,
+        default=0.70,
+        help="Auto-disable sparring once vsMilestone reaches this score (0.0 disables auto-stop; default: 0.70)",
+    )
     parser.add_argument(
         "--init-from-buffer",
         type=str,
@@ -230,15 +280,22 @@ def main() -> None:
             batch_size=args.batch_size,
             buffer_capacity=args.buffer_capacity,
             save_buffer_every=args.save_buffer_every,
+            keep_last_checkpoints=args.keep_last_ckpts,
+            milestone_every=args.milestone_every,
             value_loss_weight=args.value_loss_weight,
             use_symmetry_augmentation=not args.no_symmetry,
             arena_games=args.arena_games,
+            arena_sims=args.arena_sims,
             benchmark_every=args.benchmark_every,
             benchmark_games=args.benchmark_games,
+            benchmark_sims=args.benchmark_sims,
             benchmark_mcts_games=args.benchmark_mcts_games,
             benchmark_mcts_sims=args.benchmark_mcts_sims,
             milestone_checkpoint=args.milestone_checkpoint,
             milestone_games=args.milestone_games,
+            sparring_stop_threshold=(
+                args.sparring_stop_threshold if args.sparring_stop_threshold > 0.0 else None
+            ),
             target_vs_heuristic=args.target_vs_heuristic,
             checkpoint_dir=args.checkpoint_dir,
         ),
@@ -266,6 +323,11 @@ def main() -> None:
                 s.strip() for s in args.endgame_seed_exclude_stages.split(",") if s.strip()
             ),
             endgame_seed_full_search_prob=args.endgame_seed_full_search_prob,
+            sharp_full_search_prob=args.sharp_full_search_prob,
+            sharp_simulations=args.sharp_sims,
+            value_discount=args.value_discount,
+            sparring_checkpoint=args.sparring_checkpoint,
+            sparring_prob=args.sparring_prob if args.sparring_checkpoint else 0.0,
         ),
     )
 
