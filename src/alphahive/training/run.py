@@ -75,6 +75,17 @@ def main() -> None:
         help="Max graphs per batched GPU inference pass when --gpu-inference is set",
     )
     parser.add_argument(
+        "--gpu-games-per-worker",
+        type=int,
+        default=2,
+        help="Pipelined concurrent games per CPU worker when --gpu-inference is set (default: 2)",
+    )
+    parser.add_argument(
+        "--no-gpu-fp16",
+        action="store_true",
+        help="Disable float16 inference on MPS when --gpu-inference is set (use float32)",
+    )
+    parser.add_argument(
         "--full-search-prob",
         type=float,
         default=0.25,
@@ -276,6 +287,8 @@ def main() -> None:
             num_workers=args.workers,
             use_gpu_inference=args.gpu_inference,
             gpu_max_batch_size=args.gpu_max_batch_size,
+            gpu_games_per_worker=args.gpu_games_per_worker,
+            gpu_fp16=not args.no_gpu_fp16,
             train_steps_per_iter=args.train_steps,
             batch_size=args.batch_size,
             buffer_capacity=args.buffer_capacity,
@@ -375,7 +388,11 @@ def main() -> None:
         else f"HiveGNN(d={trainer.model.config.hidden_dim},L={trainer.model.config.num_layers})"
     )
     exp_label = args.expansions.upper() if args.expansions else "BASE"
-    sp_mode = f"GPU-Batched(bs={args.mcts_batch_size},max={args.gpu_max_batch_size})" if args.gpu_inference else f"CPU(bs={args.mcts_batch_size})"
+    sp_mode = (
+        f"GPU-Batched(bs={args.mcts_batch_size},max={args.gpu_max_batch_size},gpw={args.gpu_games_per_worker},fp16={not args.no_gpu_fp16})"
+        if args.gpu_inference
+        else f"CPU(bs={args.mcts_batch_size})"
+    )
     print(
         f"AlphaHive Training ({exp_label}) | {arch_label} | train={trainer.train_device} | "
         f"selfplay={sp_mode} x{args.workers} | iters={iter_label} | sims={args.sims}/{args.fast_sims} "

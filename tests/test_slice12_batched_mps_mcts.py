@@ -65,11 +65,15 @@ class TestGPUSelfPlayPool:
             expansions="mlp",
         )
 
-        with GPUSelfPlayPool(num_workers=2, max_batch_size=16, max_wait_ms=1.5) as pool:
+        with GPUSelfPlayPool(
+            num_workers=2, max_batch_size=16, max_wait_ms=1.5, games_per_worker=2, use_fp16=True
+        ) as pool:
             samples, results, plies = pool.generate(
                 model, num_games=4, config=cfg, device=device, base_seed=100
             )
 
+        # Training model weights must remain untouched in float32
+        assert next(model.parameters()).dtype == torch.float32
         assert len(results) == 4
         assert len(plies) == 4
         assert len(samples) > 0

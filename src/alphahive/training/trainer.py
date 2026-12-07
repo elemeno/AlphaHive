@@ -47,6 +47,8 @@ class TrainConfig:
     num_workers: int = 1
     use_gpu_inference: bool = False
     gpu_max_batch_size: int = 64
+    gpu_games_per_worker: int = 2
+    gpu_fp16: bool = True
     num_iterations: int = 3  # 0 = run indefinitely until target_vs_heuristic or stop_requested
     buffer_capacity: int = 50_000
     grad_clip_norm: float = 1.0
@@ -633,6 +635,8 @@ class AlphaZeroTrainer:
             GPUSelfPlayPool(
                 num_workers=self.train_config.num_workers,
                 max_batch_size=self.train_config.gpu_max_batch_size,
+                games_per_worker=self.train_config.gpu_games_per_worker,
+                use_fp16=self.train_config.gpu_fp16,
             )
             if use_gpu_sp
             else None

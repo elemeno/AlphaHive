@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -59,6 +60,7 @@ class SelfPlayConfig:
 
 
 _SPARRING_EVAL_CACHE: dict[tuple[str, str], NeuralEvaluator] = {}
+_SPARRING_CACHE_LOCK = threading.Lock()
 
 
 def _load_sparring_evaluator(path: str, device: str = "cpu") -> NeuralEvaluator:
@@ -67,13 +69,17 @@ def _load_sparring_evaluator(path: str, device: str = "cpu") -> NeuralEvaluator:
     cached = _SPARRING_EVAL_CACHE.get(key)
     if cached is not None:
         return cached
-    from alphahive.training.trainer import load_checkpoint
+    with _SPARRING_CACHE_LOCK:
+        cached = _SPARRING_EVAL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        from alphahive.training.trainer import load_checkpoint
 
-    sparring_model, _ = load_checkpoint(path, device=device)
-    sparring_model.eval()
-    ev = NeuralEvaluator(sparring_model, device=device)
-    _SPARRING_EVAL_CACHE[key] = ev
-    return ev
+        sparring_model, _ = load_checkpoint(path, device=device)
+        sparring_model.eval()
+        ev = NeuralEvaluator(sparring_model, device=device)
+        _SPARRING_EVAL_CACHE[key] = ev
+        return ev
 
 
 def _is_sharp_position(state: GameState) -> bool:

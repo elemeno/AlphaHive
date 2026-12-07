@@ -2,17 +2,21 @@
 
 Architecture:
 - ``num_workers`` persistent CPU worker processes run Hive game logic, virtual-loss
-  batched MCTS, and local ``encode_state``/``encode_actions`` (sending only tiny
-  NumPy arrays over direct OS ``multiprocessing.Queue`` pipes).
+  batched MCTS, and local ``encode_state``/``encode_actions`` (sending only lean
+  NumPy array tuples over direct OS ``multiprocessing.Queue`` pipes).
+- Each worker runs ``games_per_worker`` pipelined game threads (default 2) so while
+  one game thread waits on the GPU response queue (releasing the GIL), sibling
+  threads prepare the next MCTS leaf batch — keeping MPS batch sizes saturated.
 - The main process runs a single batched GPU inference loop on Apple Silicon ``mps``
-  (accumulating up to ``max_batch_size`` graphs across all workers per forward pass),
-  achieving ~6,000+ graphs/s with zero extra Metal contexts and zero weight-copy IPC.
+  in ``float16`` (by default on MPS) with a single GPU->CPU synchronization per batch.
 """
 
 from __future__ import annotations
 
+import copy
 import multiprocessing
 import queue
+import threading
 import time
 from typing import Any
 
@@ -33,15 +37,15 @@ from alphahive.training.selfplay import SelfPlayConfig, run_self_play_game
 
 
 class RemoteGPUEvaluator:
-    """MCTS ``Evaluator`` inside a CPU worker that sends encoded graph batches to the GPU server."""
+    """MCTS ``Evaluator`` inside a CPU worker that sends lean graph batches to the GPU server."""
 
     def __init__(
         self,
-        worker_id: int,
+        slot_id: int,
         request_queue: Any,
         response_queue: Any,
     ) -> None:
-        self._worker_id = worker_id
+        self._slot_id = slot_id
         self._request_queue = request_queue
         self._response_queue = response_queue
 
@@ -59,10 +63,16 @@ class RemoteGPUEvaluator:
     ) -> list[tuple[dict[Action, float], float]]:
         if not states:
             return []
-        enc_graphs = [encode_state(s) for s in states]
-        enc_actions = [encode_actions(g, acts) for g, acts in zip(enc_graphs, legal_actions_list)]
+        raw_graphs = []
+        raw_actions = []
+        for s, acts in zip(states, legal_actions_list):
+            g = encode_state(s)
+            a = encode_actions(g, acts)
+            # Strip coord_to_idx dict from IPC payload (unused by GPU server)
+            raw_graphs.append((g.node_features, g.edge_src, g.edge_dst, g.edge_dir, g.global_features))
+            raw_actions.append((a.action_kind, a.piece_type, a.src_node, a.dst_node))
 
-        self._request_queue.put((self._worker_id, enc_graphs, enc_actions))
+        self._request_queue.put((self._slot_id, raw_graphs, raw_actions))
         probs_list, vals_list = self._response_queue.get()
 
         results: list[tuple[dict[Action, float], float]] = []
@@ -71,17 +81,14 @@ class RemoteGPUEvaluator:
         return results
 
 
-def _gpu_selfplay_worker_loop(
-    worker_id: int,
+def _run_slot_loop(
+    slot_id: int,
     task_queue: Any,
     result_queue: Any,
     request_queue: Any,
     response_queue: Any,
 ) -> None:
-    """Persistent CPU worker loop: pulls game tasks, runs MCTS via RemoteGPUEvaluator."""
-    torch.set_num_threads(1)
-    remote_eval = RemoteGPUEvaluator(worker_id, request_queue, response_queue)
-
+    remote_eval = RemoteGPUEvaluator(slot_id, request_queue, response_queue)
     while True:
         task = task_queue.get()
         if task is None:
@@ -96,6 +103,33 @@ def _gpu_selfplay_worker_loop(
         result_queue.put((samples, result, plies))
 
 
+def _gpu_selfplay_worker_loop(
+    slots: list[tuple[int, Any]],
+    task_queue: Any,
+    result_queue: Any,
+    request_queue: Any,
+) -> None:
+    """Persistent CPU worker loop running ``len(slots)`` pipelined game threads."""
+    torch.set_num_threads(1)
+    if len(slots) == 1:
+        slot_id, resp_q = slots[0]
+        _run_slot_loop(slot_id, task_queue, result_queue, request_queue, resp_q)
+        return
+
+    threads = [
+        threading.Thread(
+            target=_run_slot_loop,
+            args=(slot_id, task_queue, result_queue, request_queue, resp_q),
+            daemon=True,
+        )
+        for slot_id, resp_q in slots
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
 class GPUSelfPlayPool:
     """Persistent CPU worker pool backed by a centralized MPS/GPU batched inference loop."""
 
@@ -105,30 +139,39 @@ class GPUSelfPlayPool:
         *,
         max_batch_size: int = 64,
         max_wait_ms: float = 2.0,
+        games_per_worker: int = 2,
+        use_fp16: bool = True,
     ) -> None:
         self.num_workers = max(1, num_workers)
         self.max_batch_size = max(1, max_batch_size)
         self.max_wait_s = max(0.0002, max_wait_ms / 1000.0)
+        self.games_per_worker = max(1, games_per_worker)
+        self.use_fp16 = bool(use_fp16)
 
         ctx = multiprocessing.get_context("spawn")
         self._task_queue = ctx.Queue()
         self._result_queue = ctx.Queue()
         self._request_queue = ctx.Queue()
-        self._response_queues = [ctx.Queue() for _ in range(self.num_workers)]
-        self._workers = [
-            ctx.Process(
+        total_slots = self.num_workers * self.games_per_worker
+        self._response_queues = [ctx.Queue() for _ in range(total_slots)]
+        self._workers = []
+        for wid in range(self.num_workers):
+            base = wid * self.games_per_worker
+            worker_slots = [
+                (base + offset, self._response_queues[base + offset])
+                for offset in range(self.games_per_worker)
+            ]
+            p = ctx.Process(
                 target=_gpu_selfplay_worker_loop,
                 args=(
-                    wid,
+                    worker_slots,
                     self._task_queue,
                     self._result_queue,
                     self._request_queue,
-                    self._response_queues[wid],
                 ),
                 daemon=True,
             )
-            for wid in range(self.num_workers)
-        ]
+            self._workers.append(p)
         for p in self._workers:
             p.start()
 
@@ -147,11 +190,15 @@ class GPUSelfPlayPool:
             return [], [], []
 
         dev = torch.device(device)
+        run_fp16 = self.use_fp16 and dev.type == "mps"
         was_training = model.training
-        orig_device = next(model.parameters()).device
-        if orig_device != dev:
-            model = model.to(dev)
-        model.eval()
+        if run_fp16:
+            inf_model = copy.deepcopy(model).to(device=dev, dtype=torch.float16)
+            inf_model.eval()
+        else:
+            orig_device = next(model.parameters()).device
+            inf_model = model if orig_device == dev else model.to(dev)
+            inf_model.eval()
 
         for i in range(num_games):
             self._task_queue.put((base_seed + i * 100, config))
@@ -178,7 +225,7 @@ class GPUSelfPlayPool:
                     break
 
                 # 2. Drain pending inference requests into one GPU batch
-                pending_reqs: list[tuple[int, list[EncodedGraph], list[EncodedActions]]] = []
+                pending_reqs: list[tuple[int, list[tuple[Any, ...]], list[tuple[Any, ...]]]] = []
                 total_graphs = 0
 
                 try:
@@ -200,33 +247,49 @@ class GPUSelfPlayPool:
                     except queue.Empty:
                         break
 
-                # 3. Run single batched forward pass on MPS/GPU
+                # 3. Run single batched forward pass on MPS/GPU with single GPU->CPU sync
                 flat_graphs: list[EncodedGraph] = []
                 flat_actions: list[EncodedActions] = []
-                slices: list[tuple[int, int, int]] = []  # (worker_id, start, end)
+                slices: list[tuple[int, int, int]] = []  # (slot_id, start, end)
 
-                for wid, gs, acts in pending_reqs:
+                for slot_id, gs, acts in pending_reqs:
                     start = len(flat_graphs)
-                    flat_graphs.extend(gs)
-                    flat_actions.extend(acts)
-                    slices.append((wid, start, len(flat_graphs)))
+                    for nf, es, ed, edir, gf in gs:
+                        flat_graphs.append(EncodedGraph(nf, es, ed, edir, gf, {}))
+                    for ak, pt, sn, dn in acts:
+                        flat_actions.append(EncodedActions(ak, pt, sn, dn))
+                    slices.append((slot_id, start, len(flat_graphs)))
 
                 batch = collate_graph_batch(flat_graphs, flat_actions).to(dev)
-                logits_list, values = model(batch)
-                vals_cpu = values.cpu().tolist()
-                probs_cpu = [torch.softmax(logits, dim=-1).cpu().tolist() for logits in logits_list]
+                if run_fp16:
+                    batch.node_features = batch.node_features.to(torch.float16)
+                    batch.global_features = batch.global_features.to(torch.float16)
 
-                # 4. Dispatch responses back to each worker
-                for wid, start, end in slices:
-                    self._response_queues[wid].put((probs_cpu[start:end], vals_cpu[start:end]))
+                logits_list, values = inf_model(batch)
+                flat_probs = torch.cat(
+                    [torch.softmax(logits.float(), dim=-1) for logits in logits_list], dim=0
+                )
+                vals_cpu = values.float().cpu().tolist()
+                flat_cpu = flat_probs.cpu().tolist()
+
+                probs_cpu: list[list[float]] = []
+                idx = 0
+                for count in batch.action_counts:
+                    probs_cpu.append(flat_cpu[idx : idx + count])
+                    idx += count
+
+                # 4. Dispatch responses back to each slot
+                for slot_id, start, end in slices:
+                    self._response_queues[slot_id].put((probs_cpu[start:end], vals_cpu[start:end]))
         finally:
-            if was_training:
+            if not run_fp16 and was_training:
                 model.train()
 
         return all_samples, all_results, all_plies
 
     def close(self) -> None:
-        for _ in self._workers:
+        total_slots = self.num_workers * self.games_per_worker
+        for _ in range(total_slots):
             self._task_queue.put(None)
         for p in self._workers:
             p.join(timeout=5.0)
