@@ -260,6 +260,36 @@ def main() -> None:
         default=0.75,
         help="Override --full-search-prob on --endgame-seed-games starts (default: 0.75)",
     )
+    parser.add_argument(
+        "--distill-games",
+        type=str,
+        default=None,
+        help="Comma-separated JSONL game logs (e.g. online_games.jsonl) for high-Elo supervised distillation",
+    )
+    parser.add_argument(
+        "--distill-min-rating",
+        type=float,
+        default=2200.0,
+        help="Minimum player rating to imitate in --distill-games (default: 2200.0)",
+    )
+    parser.add_argument(
+        "--distill-ratio",
+        type=float,
+        default=0.15,
+        help="Fraction of each training mini-batch drawn from --distill-games (default: 0.15)",
+    )
+    parser.add_argument(
+        "--distill-smoothing",
+        type=float,
+        default=0.05,
+        help="Label smoothing applied to expert policy targets in --distill-games (default: 0.05)",
+    )
+    parser.add_argument(
+        "--distill-warmup-steps",
+        type=int,
+        default=0,
+        help="Optional 50/50 self-play+distillation warmup steps at startup before self-play (default: 0)",
+    )
     parser.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     parser.add_argument(
         "--resume",
@@ -309,6 +339,13 @@ def main() -> None:
             sparring_stop_threshold=(
                 args.sparring_stop_threshold if args.sparring_stop_threshold > 0.0 else None
             ),
+            distill_games_paths=tuple(
+                p.strip() for p in (args.distill_games or "").split(",") if p.strip()
+            ),
+            distill_min_rating=args.distill_min_rating,
+            distill_ratio=args.distill_ratio,
+            distill_policy_smoothing=args.distill_smoothing,
+            distill_warmup_steps=args.distill_warmup_steps,
             target_vs_heuristic=args.target_vs_heuristic,
             checkpoint_dir=args.checkpoint_dir,
         ),
@@ -370,6 +407,30 @@ def main() -> None:
             f"avg_loss={boot['loss']:.4f} (pol={boot['policy_loss']:.4f}, val={boot['value_loss']:.4f})",
             flush=True,
         )
+
+    if trainer._distill_samples:
+        st = trainer._distill_stats
+        print(
+            f"Distillation pool loaded: {st.get('samples_loaded', 0)} strong moves from "
+            f"{st.get('games_used', 0)} games (min_rating={args.distill_min_rating:.0f}, "
+            f"ratio={args.distill_ratio:.2f}, smoothing={args.distill_smoothing:.2f})",
+            flush=True,
+        )
+        if args.distill_warmup_steps > 0:
+            print(
+                f"Running {args.distill_warmup_steps} 50/50 self-play+distillation warmup steps "
+                f"on {trainer.train_device}...",
+                flush=True,
+            )
+            wstats = trainer.warmup_from_distill(
+                steps=args.distill_warmup_steps,
+                batch_size=args.batch_size,
+            )
+            print(
+                f"Distillation warmup complete | avg_loss={wstats['avg_loss']:.4f} "
+                f"(pol={wstats['avg_policy_loss']:.4f}, val={wstats['avg_value_loss']:.4f})",
+                flush=True,
+            )
 
     def _handle_stop(signum: int, _frame: Any) -> None:
         print(

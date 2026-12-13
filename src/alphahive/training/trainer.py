@@ -28,6 +28,7 @@ from alphahive.training.benchmark_eval import (
     metrics_to_dict,
 )
 from alphahive.training.buffer import ReplayBuffer, TrainingSample
+from alphahive.training.distill import load_distillation_samples
 from alphahive.training.inference_server import GPUSelfPlayPool
 from alphahive.training.parallel import SelfPlayPool
 from alphahive.training.selfplay import SelfPlayConfig
@@ -65,6 +66,11 @@ class TrainConfig:
     milestone_checkpoint: str | None = None
     milestone_games: int = 6
     sparring_stop_threshold: float | None = 0.70
+    distill_games_paths: tuple[str, ...] = ()
+    distill_min_rating: float = 2200.0
+    distill_ratio: float = 0.15
+    distill_policy_smoothing: float = 0.05
+    distill_warmup_steps: int = 0
     target_vs_heuristic: float | None = None
     save_buffer_every: int = 1
     keep_last_checkpoints: int = 5  # Rolling window of recent ckpt_iter_*.pt to keep (<=0 = keep all)
@@ -291,9 +297,80 @@ class AlphaZeroTrainer:
                 self._milestone_model, ms_payload = load_checkpoint(ms_path, device="cpu")
                 self._milestone_label = f"{ms_path.name} (iter {ms_payload.get('iteration', '?')})"
 
+        self._distill_samples: list[TrainingSample] = []
+        self._distill_stats: dict[str, int] = {}
+        if self.train_config.distill_games_paths:
+            self._distill_samples, self._distill_stats = load_distillation_samples(
+                self.train_config.distill_games_paths,
+                expansions=self.selfplay_config.expansions,
+                min_rating=self.train_config.distill_min_rating,
+                policy_smoothing=self.train_config.distill_policy_smoothing,
+                value_discount=self.selfplay_config.value_discount,
+            )
+
     def request_stop(self) -> None:
         """Signal the training loop to stop cleanly after the current iteration."""
         self._stop_requested = True
+
+    def _sample_mixed_batch(
+        self,
+        batch_size: int,
+        *,
+        distill_ratio: float | None = None,
+    ) -> list[TrainingSample]:
+        """Sample a mini-batch mixing self-play replay buffer and optional high-Elo distillation."""
+        ratio = self.train_config.distill_ratio if distill_ratio is None else distill_ratio
+        if not self._distill_samples or ratio <= 0.0:
+            return self.buffer.sample(batch_size, rng=self._rng)
+        if len(self.buffer) == 0:
+            n_d = min(batch_size, len(self._distill_samples))
+            return self._rng.sample(self._distill_samples, n_d)
+        n_distill = max(1, min(batch_size - 1, int(round(batch_size * ratio))))
+        n_distill = min(n_distill, len(self._distill_samples))
+        n_buf = batch_size - n_distill
+        buf_part = self.buffer.sample(n_buf, rng=self._rng)
+        distill_part = self._rng.sample(self._distill_samples, n_distill)
+        return buf_part + distill_part
+
+    def warmup_from_distill(
+        self,
+        steps: int = 200,
+        *,
+        batch_size: int | None = None,
+        distill_ratio: float = 0.50,
+    ) -> dict[str, float]:
+        """Run a 50/50 self-play + high-Elo distillation warmup pass without overwriting self-play."""
+        if not self._distill_samples or steps <= 0:
+            return {"steps": 0, "avg_loss": 0.0, "avg_policy_loss": 0.0, "avg_value_loss": 0.0}
+
+        bs = batch_size or self.train_config.batch_size
+        loss_sum = 0.0
+        pol_sum = 0.0
+        val_sum = 0.0
+        for _ in range(steps):
+            batch_samples = self._sample_mixed_batch(bs, distill_ratio=distill_ratio)
+            stats = train_step(
+                self.model,
+                self.optimizer,
+                batch_samples,
+                self.train_device,
+                value_loss_weight=self.train_config.value_loss_weight,
+                grad_clip_norm=self.train_config.grad_clip_norm,
+                use_symmetry_augmentation=self.train_config.use_symmetry_augmentation,
+                rng=self._rng,
+            )
+            loss_sum += stats["loss"]
+            pol_sum += stats["policy_loss"]
+            val_sum += stats["value_loss"]
+
+        self.best_model = copy.deepcopy(self.model).to("cpu")
+        self.best_model.eval()
+        return {
+            "steps": steps,
+            "avg_loss": loss_sum / steps,
+            "avg_policy_loss": pol_sum / steps,
+            "avg_value_loss": val_sum / steps,
+        }
 
     def pretrain_from_buffer(
         self,
@@ -475,7 +552,7 @@ class AlphaZeroTrainer:
         steps = self.train_config.train_steps_per_iter if len(self.buffer) > 0 else 0
 
         for _ in range(steps):
-            batch_samples = self.buffer.sample(self.train_config.batch_size, rng=self._rng)
+            batch_samples = self._sample_mixed_batch(self.train_config.batch_size)
             stats = train_step(
                 self.model,
                 self.optimizer,
