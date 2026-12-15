@@ -544,3 +544,59 @@ def test_ab_verify_switches_away_from_refuted_mcts_move() -> None:
     engine.evaluator = _MirageEval()  # type: ignore[assignment]
     picked2 = engine._ab_verify_candidates(st, root, bad_act, None, time_cap_s=2.0, game_id="test-ab-mirage")
     assert picked2 == bad_act
+
+
+def test_eval_batch_size_defaults_and_batched_evaluator_parity() -> None:
+    cfg = GNNConfig(hidden_dim=16, num_layers=1)
+    model = HiveGNN(cfg)
+
+    eng_default = AlphaHiveEngine(model=model, device="cpu", sims=8)
+    assert eng_default.eval_batch_size == 1
+    assert eng_default.use_fp16 is False
+    assert eng_default.mcts.config.eval_batch_size == 1
+
+    eng_batched = AlphaHiveEngine(model=model, device="cpu", sims=8, eval_batch_size=4)
+    assert eng_batched.eval_batch_size == 4
+    assert eng_batched.mcts.config.eval_batch_size == 4
+
+    s1 = GameState(GameConfig())
+    s2 = s1.clone()
+    s2.apply_action(s1.legal_actions()[0], validate=False)
+    l1, l2 = s1.legal_actions(), s2.legal_actions()
+
+    single1 = eng_batched.evaluator.evaluate(s1, l1)
+    single2 = eng_batched.evaluator.evaluate(s2, l2)
+    batched = eng_batched.evaluator.evaluate_batch([s1, s2], [l1, l2])
+    assert abs(batched[0][1] - single1[1]) < 1e-5
+    assert abs(batched[1][1] - single2[1]) < 1e-5
+
+
+def test_ab_verify_sharp_extension_evaluates_ply3_defense() -> None:
+    import time
+    from alphahive.core.types import Action, Color, PieceType
+
+    cfg = GNNConfig(hidden_dim=16, num_layers=1)
+    model = HiveGNN(cfg)
+    engine = AlphaHiveEngine(model=model, device="cpu", sims=8, ab_extend_sharp=True)
+
+    # Build a small board where White's Queen is placed and opponent has a legal move
+    st = GameState(GameConfig())
+    st.apply_action(Action.place(PieceType.QUEEN, (0, 0)), validate=False)
+    st.apply_action(Action.place(PieceType.QUEEN, (1, 0)), validate=False)
+    legal = st.legal_actions()
+
+    # Stub evaluator: returns a high value (+0.60 for us, i.e. -0.60 for opp at ply 3)
+    class _RescueEval:
+        def evaluate(self, s, acts):
+            priors = {a: 1.0 / len(acts) for a in acts}
+            return priors, -0.60  # opponent's perspective at s3 -> +0.60 for us
+
+    engine.evaluator = _RescueEval()  # type: ignore[assignment]
+    val = engine._extend_sharp_node(
+        st,
+        legal,
+        {a: 1.0 / len(legal) for a in legal},
+        Color.WHITE,
+        deadline=time.perf_counter() + 2.0,
+    )
+    assert abs(val - 0.60) < 1e-5

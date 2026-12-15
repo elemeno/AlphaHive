@@ -101,6 +101,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Torch device for neural network evaluation (default: auto).",
     )
     engine_group.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=None,
+        help="Virtual-loss MCTS leaf batch size (default: 8 on MPS, 1 on CPU).",
+    )
+    engine_group.add_argument(
+        "--no-fp16",
+        action="store_true",
+        help="Disable float16 inference when running on MPS (use float32).",
+    )
+    engine_group.add_argument(
         "--no-clock-management",
         action="store_true",
         help="Disable dynamic clock-based simulation scaling and always use --sims.",
@@ -308,6 +319,8 @@ def _build_config(args: argparse.Namespace) -> BotConfig:
         max_move_time_s=args.max_move_time,
         c_puct=args.c_puct,
         device=args.device,
+        eval_batch_size=args.eval_batch_size,
+        use_fp16=not args.no_fp16,
         use_clock_management=not args.no_clock_management,
         opening_temperature=args.opening_temp,
         opening_temp_plies=args.opening_temp_plies,
@@ -347,6 +360,8 @@ async def _run_bot(config: BotConfig) -> None:
     engine = AlphaHiveEngine.from_checkpoint(
         config.model_path,
         device=config.device,
+        eval_batch_size=config.eval_batch_size,
+        use_fp16=config.use_fp16,
         sims=config.sims,
         min_sims=config.min_sims,
         max_sims=config.max_sims,

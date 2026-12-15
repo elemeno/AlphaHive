@@ -335,10 +335,19 @@ class AlphaHiveEngine:
         ab_top_k: int = 5,
         ab_reply_k: int = 4,
         ab_time_cap_s: float = 1.2,
+        ab_extend_sharp: bool = True,
+        eval_batch_size: int | None = None,
+        use_fp16: bool = True,
         rng_seed: int | None = None,
         checkpoint_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.device: torch.device = resolve_device(device)
+        self.use_fp16: bool = bool(use_fp16) and self.device.type == "mps"
+        self.eval_batch_size: int = (
+            max(1, int(eval_batch_size))
+            if eval_batch_size is not None
+            else (8 if self.device.type == "mps" else 1)
+        )
         self.model: HiveGNN = model.to(self.device)
         self.model.eval()
         self.sims: int = max(1, int(sims))
@@ -353,10 +362,13 @@ class AlphaHiveEngine:
         self.ab_top_k: int = max(2, int(ab_top_k))
         self.ab_reply_k: int = max(1, int(ab_reply_k))
         self.ab_time_cap_s: float = max(0.1, float(ab_time_cap_s))
+        self.ab_extend_sharp: bool = bool(ab_extend_sharp)
         self._rng: random.Random = random.Random(rng_seed)
         self.checkpoint_metadata: dict[str, Any] = dict(checkpoint_metadata or {})
 
-        self.evaluator = NeuralEvaluator(self.model, device=self.device)
+        self.evaluator = NeuralEvaluator(
+            self.model, device=self.device, use_fp16=self.use_fp16
+        )
         self.mcts = MCTS(
             evaluator=self.evaluator,
             config=MCTSConfig(
@@ -364,6 +376,7 @@ class AlphaHiveEngine:
                 c_puct=self.c_puct,
                 dirichlet_epsilon=0.0,
                 temperature=0.0,
+                eval_batch_size=self.eval_batch_size,
             ),
         )
         self._sec_per_sim: float = _DEFAULT_SEC_PER_SIM
@@ -573,6 +586,138 @@ class AlphaHiveEngine:
                 seen.add(act)
         return selected
 
+    def _eval_batch(
+        self,
+        states: list[GameState],
+        legal_actions_list: list[list[Action]],
+    ) -> list[tuple[dict[Action, float], float]]:
+        """Evaluate a batch of states, falling back cleanly if a custom/mock evaluator lacks ``evaluate_batch``."""
+        if not states:
+            return []
+        if len(states) > 1 and hasattr(self.evaluator, "evaluate_batch"):
+            return self.evaluator.evaluate_batch(states, legal_actions_list)
+        return [self.evaluator.evaluate(s, acts) for s, acts in zip(states, legal_actions_list)]
+
+    @staticmethod
+    def _is_sharp_reply(
+        prev_state: GameState,
+        after_state: GameState,
+        opp_act: Action,
+        my_color: Color,
+    ) -> bool:
+        """Return True if ``opp_act`` is a forcing Queen-climb, Pillbug-warp, or leaves our Queen at 4/6+."""
+        my_q = prev_state.queen_coords[my_color]
+        if my_q is not None and opp_act.target == my_q:
+            return True
+        if opp_act.source is not None:
+            src_node = prev_state.graph.nodes.get(opp_act.source)
+            if src_node is not None and src_node.top_piece is not None and src_node.top_piece.color is my_color:
+                return True
+        my_q_after, _ = _queen_surround_counts(after_state)
+        return my_q_after >= 4
+
+    def _extend_sharp_node(
+        self,
+        s2: GameState,
+        s2_legal: list[Action],
+        s2_priors: dict[Action, float],
+        me: Color,
+        *,
+        deadline: float,
+    ) -> float:
+        """Selective 3-to-4-ply tactical extension from a sharp opponent reply ``s2`` (our turn)."""
+        # Pick our top 3 policy replies plus any Queen-escape move
+        ordered = sorted(s2_legal, key=lambda a: s2_priors.get(a, 0.0), reverse=True)
+        my_replies: list[Action] = []
+        seen: set[Action] = set()
+        my_q = s2.queen_coords[me]
+        for a in ordered:
+            if my_q is not None and a.source == my_q:
+                my_replies.append(a)
+                seen.add(a)
+                break
+        for a in ordered:
+            if len(my_replies) >= 3:
+                break
+            if a not in seen:
+                my_replies.append(a)
+                seen.add(a)
+
+        if not my_replies:
+            return 0.0
+
+        # Build ply-3 states (opponent to move at s3)
+        s3_states: list[GameState] = []
+        s3_legals: list[list[Action]] = []
+        s3_indices: list[int] = []
+        scores: list[float | None] = [None] * len(my_replies)
+
+        for idx, my_act in enumerate(my_replies):
+            s3 = s2.clone()
+            s3.apply_action(my_act, validate=False)
+            if s3.is_terminal:
+                res3 = s3.result()
+                scores[idx] = 1.0 if _is_win_for(res3, me) else (-1.0 if _is_win_for(res3, me.opponent) else 0.0)
+                continue
+            l3 = s3.legal_actions()
+            if not l3:
+                scores[idx] = 0.0
+                continue
+            if _find_immediate_win(s3, l3) is not None:
+                scores[idx] = -1.0
+                continue
+            s3_states.append(s3)
+            s3_legals.append(l3)
+            s3_indices.append(idx)
+
+        if s3_states and time.perf_counter() < deadline:
+            evals3 = self._eval_batch(s3_states, s3_legals)
+            # Check if we have time for 4-ply refutation check on our best ply-3 defenses
+            ply4_candidates: list[tuple[int, GameState, list[Action], dict[Action, float], float]] = []
+            for idx, s3, l3, (priors3, opp_val3) in zip(s3_indices, s3_states, s3_legals, evals3):
+                my_val3 = -opp_val3  # s3 is opponent's turn
+                scores[idx] = my_val3
+                opp_q_s3, my_q_s3 = _queen_surround_counts(s3)
+                if my_q_s3 >= 4 and my_val3 > -0.5:
+                    ply4_candidates.append((idx, s3, l3, priors3, my_val3))
+
+            # Optional ply-4 check on up to 2 sharp s3 nodes (top 2 opponent replies each, batched)
+            if ply4_candidates and time.perf_counter() < deadline:
+                ply4_candidates.sort(key=lambda item: item[4], reverse=True)
+                s4_states: list[GameState] = []
+                s4_legals: list[list[Action]] = []
+                s4_owners: list[int] = []
+                for idx, s3, l3, priors3, _ in ply4_candidates[:2]:
+                    opp_top2 = self._select_critical_replies(s3, l3, priors3, me)[:2]
+                    for o4 in opp_top2:
+                        s4 = s3.clone()
+                        s4.apply_action(o4, validate=False)
+                        if s4.is_terminal:
+                            res4 = s4.result()
+                            v4 = 1.0 if _is_win_for(res4, me) else (-1.0 if _is_win_for(res4, me.opponent) else 0.0)
+                            cur = scores[idx]
+                            scores[idx] = v4 if cur is None else min(cur, v4)
+                        else:
+                            l4 = s4.legal_actions()
+                            if _find_immediate_win(s4, l4) is not None:
+                                continue
+                            s4_states.append(s4)
+                            s4_legals.append(l4)
+                            s4_owners.append(idx)
+                if s4_states and time.perf_counter() < deadline:
+                    evals4 = self._eval_batch(s4_states, s4_legals)
+                    min_by_owner: dict[int, float] = {}
+                    for owner_idx, (_, v4) in zip(s4_owners, evals4):
+                        prev = min_by_owner.get(owner_idx)
+                        if prev is None or v4 < prev:
+                            min_by_owner[owner_idx] = v4
+                    for owner_idx, min_v4 in min_by_owner.items():
+                        cur = scores[owner_idx]
+                        scores[owner_idx] = min_v4 if cur is None else min(cur, min_v4)
+
+        valid = [v for v in scores if v is not None]
+        return max(valid) if valid else 0.0
+
     def _ab_verify_candidates(
         self,
         state: GameState,
@@ -583,7 +728,7 @@ class AlphaHiveEngine:
         time_cap_s: float,
         game_id: str | None = None,
     ) -> Action:
-        """Run selective 2-ply policy-pruned Alpha-Beta over top-K MCTS moves to catch sharp refutations."""
+        """Run selective policy-pruned 2-ply (+3/4-ply sharp extension) Alpha-Beta over top-K MCTS moves."""
         ranked = sorted(
             (
                 (act, child)
@@ -609,6 +754,7 @@ class AlphaHiveEngine:
                 break
 
         me = state.current_player
+        mcts_q = float(mcts_child.q_value)
         deadline = time.perf_counter() + time_cap_s
         ab_scores: dict[Action, float] = {}
         refutations: dict[Action, Action | None] = {}
@@ -647,28 +793,58 @@ class AlphaHiveEngine:
             worst_for_us = 2.0
             worst_reply: Action | None = None
             pruned = False
+
+            # Build ply-2 reply states and batch-evaluate all non-terminal leaves in one pass
+            s2_eval_states: list[GameState] = []
+            s2_eval_legals: list[list[Action]] = []
+            s2_eval_acts: list[Action] = []
+
             for opp_act in replies:
-                if time.perf_counter() >= deadline:
-                    pruned = True
-                    break
                 s2 = s1.clone()
                 s2.apply_action(opp_act, validate=False)
                 if s2.is_terminal:
                     res2 = s2.result()
                     my_val = 1.0 if _is_win_for(res2, me) else (-1.0 if _is_win_for(res2, me.opponent) else 0.0)
+                    if my_val < worst_for_us:
+                        worst_for_us = my_val
+                        worst_reply = opp_act
+                    if worst_for_us <= alpha:
+                        break
                 else:
                     s2_legal = s2.legal_actions()
                     if _find_immediate_win(s2, s2_legal) is not None:
                         my_val = 0.99
+                        if my_val < worst_for_us:
+                            worst_for_us = my_val
+                            worst_reply = opp_act
                     else:
-                        _, my_val = self.evaluator.evaluate(s2, s2_legal)
+                        s2_eval_states.append(s2)
+                        s2_eval_legals.append(s2_legal)
+                        s2_eval_acts.append(opp_act)
 
-                if my_val < worst_for_us:
-                    worst_for_us = my_val
-                    worst_reply = opp_act
-                # Alpha-beta cutoff: opponent already has a reply worse than our best guaranteed move.
-                if worst_for_us <= alpha:
-                    break
+            if worst_for_us > alpha and s2_eval_states:
+                if time.perf_counter() >= deadline:
+                    pruned = True
+                else:
+                    evals2 = self._eval_batch(s2_eval_states, s2_eval_legals)
+                    for opp_act, s2, s2_legal, (s2_priors, my_val) in zip(
+                        s2_eval_acts, s2_eval_states, s2_eval_legals, evals2
+                    ):
+                        # Selective 3-4 ply tactical extension on sharp forcing replies
+                        if (
+                            self.ab_extend_sharp
+                            and time.perf_counter() < deadline
+                            and (my_val <= alpha + 0.15 or my_val <= mcts_q - 0.15)
+                            and self._is_sharp_reply(s1, s2, opp_act, me)
+                        ):
+                            my_val = self._extend_sharp_node(
+                                s2, s2_legal, s2_priors, me, deadline=deadline
+                            )
+                        if my_val < worst_for_us:
+                            worst_for_us = my_val
+                            worst_reply = opp_act
+                        if worst_for_us <= alpha:
+                            break
 
             if not pruned or worst_for_us <= alpha:
                 ab_scores[cand_act] = worst_for_us
@@ -852,7 +1028,8 @@ class AlphaHiveEngine:
         else:
             deadline = start + time_budget_s
             start_visits = root.visit_count if root is not None else 0
-            target = max(self.min_sims, start_visits + _CHUNK_SIMS)
+            chunk_sims = max(_CHUNK_SIMS, self.eval_batch_size * 4)
+            target = max(self.min_sims, start_visits + chunk_sims)
             while True:
                 action, policy_pi, root = self.mcts.search(
                     state,
@@ -878,7 +1055,7 @@ class AlphaHiveEngine:
                     if counts[0] >= 0.85 * root.visit_count and (counts[0] - counts[1]) > rem_sims:
                         break
 
-                target = root.visit_count + _CHUNK_SIMS
+                target = root.visit_count + chunk_sims
 
         action = self._select_final_action(root, action, safe_set, ply=state.ply)
 

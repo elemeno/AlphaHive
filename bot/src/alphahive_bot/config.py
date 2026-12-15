@@ -112,6 +112,8 @@ class BotConfig:
     max_move_time_s: float = 20.0
     c_puct: float = 1.5
     device: str = "auto"
+    eval_batch_size: int | None = None
+    use_fp16: bool = True
     use_clock_management: bool = True
     opening_temperature: float = 0.45
     opening_temp_plies: int = 4

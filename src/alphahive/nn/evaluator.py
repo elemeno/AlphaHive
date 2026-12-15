@@ -24,9 +24,15 @@ class NeuralEvaluator:
         self,
         model: HiveGNN,
         device: torch.device | str | None = None,
+        *,
+        use_fp16: bool = False,
     ) -> None:
         self.device = torch.device(device) if device is not None else next(model.parameters()).device
-        self.model = model.to(self.device)
+        self.use_fp16 = bool(use_fp16) and self.device.type == "mps"
+        if self.use_fp16:
+            self.model = model.to(device=self.device, dtype=torch.float16)
+        else:
+            self.model = model.to(self.device)
         self.model.eval()
 
     @torch.inference_mode()
@@ -41,13 +47,19 @@ class NeuralEvaluator:
 
         # Fast single-graph batch construction (avoids numpy concat/stack overhead)
         dev = self.device
+        nf = torch.from_numpy(enc_graph.node_features).to(dev)
+        gf = torch.from_numpy(enc_graph.global_features).unsqueeze(0).to(dev)
+        if self.use_fp16:
+            nf = nf.to(torch.float16)
+            gf = gf.to(torch.float16)
+
         batch = GraphBatch(
-            node_features=torch.from_numpy(enc_graph.node_features).to(dev),
+            node_features=nf,
             edge_src=torch.from_numpy(enc_graph.edge_src).to(dev),
             edge_dst=torch.from_numpy(enc_graph.edge_dst).to(dev),
             edge_dir=torch.from_numpy(enc_graph.edge_dir).to(dev),
             node_batch=torch.zeros(enc_graph.num_nodes, dtype=torch.int64, device=dev),
-            global_features=torch.from_numpy(enc_graph.global_features).unsqueeze(0).to(dev),
+            global_features=gf,
             batch_size=1,
             action_kind=torch.from_numpy(enc_actions.action_kind).to(dev),
             action_piece_type=torch.from_numpy(enc_actions.piece_type).to(dev),
@@ -58,8 +70,8 @@ class NeuralEvaluator:
         )
 
         logits_list, values = self.model(batch)
-        probs = torch.softmax(logits_list[0], dim=-1).cpu().tolist()
-        value = float(values[0].item())
+        probs = torch.softmax(logits_list[0].float(), dim=-1).cpu().tolist()
+        value = float(values[0].float().item())
 
         priors = {a: float(p) for a, p in zip(legal_actions, probs)}
         return priors, value
@@ -79,12 +91,21 @@ class NeuralEvaluator:
         enc_graphs = [encode_state(s) for s in states]
         enc_actions = [encode_actions(g, acts) for g, acts in zip(enc_graphs, legal_actions_list)]
         batch = collate_graph_batch(enc_graphs, enc_actions).to(self.device)
+        if self.use_fp16:
+            batch.node_features = batch.node_features.to(torch.float16)
+            batch.global_features = batch.global_features.to(torch.float16)
 
         logits_list, values = self.model(batch)
-        vals_cpu = values.cpu().tolist()
+        flat_probs = torch.cat(
+            [torch.softmax(logits.float(), dim=-1) for logits in logits_list], dim=0
+        )
+        vals_cpu = values.float().cpu().tolist()
+        flat_cpu = flat_probs.cpu().tolist()
 
         results: list[tuple[dict[Action, float], float]] = []
-        for acts, logits, val in zip(legal_actions_list, logits_list, vals_cpu):
-            probs = torch.softmax(logits, dim=-1).cpu().tolist()
+        idx = 0
+        for acts, count, val in zip(legal_actions_list, batch.action_counts, vals_cpu):
+            probs = flat_cpu[idx : idx + count]
+            idx += count
             results.append(({a: float(p) for a, p in zip(acts, probs)}, float(val)))
         return results
