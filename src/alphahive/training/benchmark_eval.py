@@ -31,6 +31,7 @@ class LadderMatchResult:
     losses: int
     draws: int
     score: float
+    num_pairs: int = 0
     paired_se: float | None = None
     elo_diff: float = 0.0
     elo_ci95_low: float | None = None
@@ -165,6 +166,8 @@ def evaluate_against_baselines(
                     opening_plies=opening_plies,
                 )
                 se = l_stats.paired_se
+                # Avoid collapsing CI to a misleading zero-width point when all pair scores tie
+                has_nonzero_se = se is not None and se > 1e-9
                 ladder_out.append(
                     LadderMatchResult(
                         label=label,
@@ -172,16 +175,17 @@ def evaluate_against_baselines(
                         losses=l_stats.agent_b_wins,
                         draws=l_stats.draws,
                         score=round(l_stats.score_rate, 4),
+                        num_pairs=len(l_stats.pair_scores),
                         paired_se=round(se, 4) if se is not None else None,
                         elo_diff=score_to_elo_diff(l_stats.score_rate),
                         elo_ci95_low=(
                             score_to_elo_diff(l_stats.score_rate - 1.96 * se)
-                            if se is not None
+                            if has_nonzero_se
                             else None
                         ),
                         elo_ci95_high=(
                             score_to_elo_diff(l_stats.score_rate + 1.96 * se)
-                            if se is not None
+                            if has_nonzero_se
                             else None
                         ),
                     )
@@ -279,14 +283,16 @@ def main() -> None:
         f"{args.games} paired games/opp @ {args.sims} sims ({res.elapsed_seconds:.1f}s)"
     )
     for lr in res.ladder_results:
+        pairs_str = f" ({lr.num_pairs}p)" if lr.num_pairs > 0 else ""
         se_str = f" ±{lr.paired_se * 100:.1f}%" if lr.paired_se is not None else ""
-        ci_str = (
-            f" [{lr.elo_ci95_low:+.0f}, {lr.elo_ci95_high:+.0f}]"
-            if lr.elo_ci95_low is not None and lr.elo_ci95_high is not None
-            else ""
-        )
+        if lr.elo_ci95_low is not None and lr.elo_ci95_high is not None:
+            ci_str = f" [{lr.elo_ci95_low:+.0f}, {lr.elo_ci95_high:+.0f}]"
+        elif lr.paired_se is not None and lr.paired_se <= 1e-9:
+            ci_str = " [0-var pairs]"
+        else:
+            ci_str = ""
         print(
-            f"  vs {lr.label:<30s}: {lr.wins}W-{lr.losses}L-{lr.draws}D | "
+            f"  vs {lr.label:<30s}: {lr.wins}W-{lr.losses}L-{lr.draws}D{pairs_str} | "
             f"score={lr.score * 100:.1f}%{se_str} | elo={lr.elo_diff:+.1f}{ci_str}"
         )
 

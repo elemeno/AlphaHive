@@ -44,6 +44,14 @@ def _format_iteration_line(m: IterationMetrics) -> str:
             f" | val_ce={vr.policy_ce:.3f} top1={vr.top1_acc * 100:.1f}% "
             f"val_mse={vr.value_mse:.3f}"
         )
+    if m.sp_val_value_loss is not None:
+        gap_str = (
+            f" (gap={m.sp_val_value_loss - m.sp_train_eval_value_loss:+.3f})"
+            if m.sp_train_eval_value_loss is not None
+            else ""
+        )
+        kl_str = f" kl={m.sp_val_policy_kl:.3f}" if m.sp_val_policy_kl is not None else ""
+        val_str += f" | sp_val={m.sp_val_value_loss:.3f}{gap_str}{kl_str}"
     return (
         f"Iter {m.iteration:03d} (total={m.total_games_played}g) | "
         f"{m.games_per_min:.1f}g/min, avg_ply={m.avg_plies:.1f}, "
@@ -149,7 +157,7 @@ def main() -> None:
         help="Optional target reads per new sample (derives train steps dynamically; overrides --train-steps)",
     )
     parser.add_argument(
-        "--ema-decay",
+        "--ema-decay-per-iter",
         type=float,
         default=0.0,
         help="Per-iteration exponential moving average decay for self-play/eval weights (e.g. 0.85-0.95; 0.0 disables)",
@@ -416,7 +424,7 @@ def main() -> None:
             gpu_fp16=not args.no_gpu_fp16,
             train_steps_per_iter=args.train_steps,
             target_replay_ratio=args.replay_ratio,
-            ema_decay=args.ema_decay,
+            ema_decay=args.ema_decay_per_iter,
             batch_size=args.batch_size,
             buffer_capacity=args.buffer_capacity,
             save_buffer_every=args.save_buffer_every,

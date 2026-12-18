@@ -129,3 +129,109 @@ def test_ema_weights_and_adaptive_replay_ratio_and_resume(tmp_path: Path) -> Non
     assert t2.ema_model is not None
     for k, ema_v in t1.ema_model.state_dict().items():
         assert torch.equal(ema_v, t2.ema_model.state_dict()[k])
+
+
+def test_fast_value_retention_does_not_alter_search_budgets_or_moves() -> None:
+    from alphahive.mcts.evaluator import HeuristicEvaluator
+
+    cfg_off = SelfPlayConfig(
+        num_simulations=4,
+        fast_simulations=1,
+        full_search_prob=0.25,
+        record_fast_search_value=False,
+        max_plies=20,
+    )
+    cfg_on = SelfPlayConfig(
+        num_simulations=4,
+        fast_simulations=1,
+        full_search_prob=0.25,
+        record_fast_search_value=True,
+        fast_value_sample_prob=0.35,
+        max_plies=20,
+    )
+    ev = HeuristicEvaluator()
+    s_off, r_off, p_off = run_self_play_game(model=None, config=cfg_off, seed=42, evaluator_override=ev)
+    s_on, r_on, p_on = run_self_play_game(model=None, config=cfg_on, seed=42, evaluator_override=ev)
+
+    assert p_off == p_on
+    assert r_off == r_on
+    pol_on = [s for s in s_on if s.policy_weight > 0.0]
+    assert len(pol_on) == len(s_off)
+    for a, b in zip(s_off, pol_on):
+        assert np.allclose(a.policy_target, b.policy_target)
+        assert a.value_target == b.value_target
+
+
+def test_warmup_syncs_ema_even_when_champion_is_preserved(tmp_path: Path) -> None:
+    import json
+
+    history = [
+        ["wG1", ""],
+        ["bP", "wG1-"],
+        ["wQ", "-wG1"],
+        ["bQ", "bP-"],
+        ["wA1", "/wQ"],
+        ["bA1", "bQ\\"],
+        ["wB1", "\\wQ"],
+        ["bB1", "bQ/"],
+        ["wM", "-wQ"],
+        ["bM", "bQ-"],
+    ]
+    rec = {
+        "game_id": "g-ema",
+        "game_type": "MLP",
+        "tournament_queen_rule": True,
+        "white_rating": 2400.0,
+        "black_rating": 2400.0,
+        "game_status": {"Finished": {"Winner": "Black"}},
+        "history": history,
+    }
+    jsonl = tmp_path / "distill.jsonl"
+    jsonl.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+    torch.manual_seed(0)
+    trainer = AlphaZeroTrainer(
+        model=HiveGNN(GNNConfig(hidden_dim=16, num_layers=1)),
+        train_config=TrainConfig(
+            arena_games=4,
+            ema_decay=0.9,
+            batch_size=4,
+            distill_games_paths=(str(jsonl),),
+            train_device="cpu",
+        ),
+        selfplay_config=SelfPlayConfig(expansions="mlp"),
+    )
+    champ_before = {k: v.clone() for k, v in trainer.best_model.state_dict().items()}
+    trainer.warmup_from_distill(steps=2, batch_size=4, update_best=False)
+
+    assert trainer.ema_model is not None
+    # Champion stayed unchanged while EMA synced to the warmed-up challenger
+    for k, v in champ_before.items():
+        assert torch.equal(v, trainer.best_model.state_dict()[k])
+    for k, v in trainer.model.state_dict().items():
+        assert torch.equal(v, trainer.ema_model.state_dict()[k])
+
+
+def test_selfplay_val_logs_raw_model_kl_and_replay_baseline(tmp_path: Path) -> None:
+    torch.manual_seed(1)
+    trainer = AlphaZeroTrainer(
+        model=HiveGNN(GNNConfig(hidden_dim=16, num_layers=1)),
+        train_config=TrainConfig(
+            num_iterations=1,
+            games_per_iter=2,
+            num_workers=1,
+            train_steps_per_iter=2,
+            batch_size=4,
+            selfplay_val_games=1,
+            val_every=1,
+            train_device="cpu",
+            checkpoint_dir=str(tmp_path),
+        ),
+        selfplay_config=SelfPlayConfig(num_simulations=4, fast_simulations=2, full_search_prob=1.0, max_plies=8),
+    )
+    hist = trainer.run()
+    m = hist[0]
+    assert m.sp_val_policy_kl is not None and m.sp_val_policy_kl >= 0.0
+    assert m.sp_val_value_loss is not None and m.sp_val_value_loss >= 0.0
+    assert m.sp_train_eval_policy_kl is not None and m.sp_train_eval_policy_kl >= 0.0
+    assert m.sp_train_eval_value_loss is not None and m.sp_train_eval_value_loss >= 0.0

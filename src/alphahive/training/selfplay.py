@@ -140,6 +140,7 @@ def run_self_play_game(
     """
     cfg = config or SelfPlayConfig()
     rng = random.Random(seed)
+    retention_rng = random.Random((seed + 999_983) if seed is not None else None)
     game_cfg = GameConfig.from_expansions(
         cfg.expansions,
         tournament_rule_no_first_turn_queen=cfg.tournament_rule_no_first_turn_queen,
@@ -260,8 +261,12 @@ def run_self_play_game(
         )
 
         keep_fast_value = (
-            cfg.record_fast_search_value
-            and (cfg.fast_value_sample_prob >= 1.0 or rng.random() < cfg.fast_value_sample_prob)
+            not is_full_search
+            and cfg.record_fast_search_value
+            and (
+                cfg.fast_value_sample_prob >= 1.0
+                or retention_rng.random() < cfg.fast_value_sample_prob
+            )
         )
         if is_full_search or keep_fast_value:
             enc_graph = encode_state(state)

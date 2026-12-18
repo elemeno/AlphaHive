@@ -132,23 +132,22 @@ class IterationMetrics:
     benchmark_result: BenchmarkResult | None = None
     validation_result: ValidationResult | None = None
     raw_validation_result: ValidationResult | None = None
-    sp_val_policy_loss: float | None = None
+    ema_validation_result: ValidationResult | None = None
+    sp_val_policy_kl: float | None = None
     sp_val_value_loss: float | None = None
+    sp_train_eval_policy_kl: float | None = None
+    sp_train_eval_value_loss: float | None = None
 
 
-def train_step(
+def _compute_batch_losses(
     model: HiveGNN,
-    optimizer: torch.optim.Optimizer,
     samples: list[TrainingSample],
     device: torch.device | str,
     *,
-    value_loss_weight: float = 1.0,
-    grad_clip_norm: float = 1.0,
     use_symmetry_augmentation: bool = False,
     rng: random.Random | None = None,
-) -> dict[str, float]:
-    """Run one AlphaZero gradient update step on a mini-batch of ``TrainingSample``s."""
-    model.train()
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute vectorized ``(policy_ce, policy_kl, value_loss, pw_sum)`` for a batch."""
     graphs = [
         apply_symmetry_to_graph(s.encoded_graph, random_symmetry_id(rng))
         if use_symmetry_augmentation
@@ -167,7 +166,6 @@ def train_step(
         np.concatenate([s.policy_target for s in samples], axis=0)
     ).to(device=device, dtype=torch.float32)
 
-    optimizer.zero_grad()
     flat_logits, pred_values, wdl_logits = model.forward_training(batch)
 
     if model.config.use_wdl_value_head and wdl_logits is not None:
@@ -184,7 +182,7 @@ def train_step(
     else:
         value_loss = F.mse_loss(pred_values.float(), target_values)
 
-    # Vectorized padded-masked policy cross-entropy (avoids per-sample Python loop)
+    # Vectorized padded-masked policy cross-entropy & KL divergence
     bs = batch.batch_size
     max_a = max(batch.action_counts)
     counts = torch.tensor(batch.action_counts, dtype=torch.int64, device=device)
@@ -200,7 +198,15 @@ def train_step(
 
     log_probs = F.log_softmax(padded_logits, dim=-1)
     safe_log_probs = torch.where(valid_mask, log_probs, torch.zeros_like(log_probs))
-    per_sample_policy_loss = -(padded_pi * safe_log_probs).sum(dim=-1)
+    per_sample_ce = -(padded_pi * safe_log_probs).sum(dim=-1)
+
+    safe_log_pi = torch.where(
+        padded_pi > 1e-12,
+        torch.log(padded_pi.clamp_min(1e-12)),
+        torch.zeros_like(padded_pi),
+    )
+    target_entropy = -(padded_pi * safe_log_pi).sum(dim=-1)
+    per_sample_kl = (per_sample_ce - target_entropy).clamp_min(0.0)
 
     policy_weights = torch.tensor(
         [float(getattr(s, "policy_weight", 1.0)) for s in samples],
@@ -208,7 +214,33 @@ def train_step(
         device=device,
     )
     pw_sum = policy_weights.sum()
-    policy_loss = (per_sample_policy_loss * policy_weights).sum() / pw_sum.clamp_min(1e-6)
+    denom = pw_sum.clamp_min(1e-6)
+    policy_ce = (per_sample_ce * policy_weights).sum() / denom
+    policy_kl = (per_sample_kl * policy_weights).sum() / denom
+    return policy_ce, policy_kl, value_loss, pw_sum
+
+
+def train_step(
+    model: HiveGNN,
+    optimizer: torch.optim.Optimizer,
+    samples: list[TrainingSample],
+    device: torch.device | str,
+    *,
+    value_loss_weight: float = 1.0,
+    grad_clip_norm: float = 1.0,
+    use_symmetry_augmentation: bool = False,
+    rng: random.Random | None = None,
+) -> dict[str, float]:
+    """Run one AlphaZero gradient update step on a mini-batch of ``TrainingSample``s."""
+    model.train()
+    optimizer.zero_grad()
+    policy_loss, _policy_kl, value_loss, _pw_sum = _compute_batch_losses(
+        model,
+        samples,
+        device,
+        use_symmetry_augmentation=use_symmetry_augmentation,
+        rng=rng,
+    )
     total_loss = policy_loss + value_loss_weight * value_loss
 
     total_loss.backward()
@@ -346,7 +378,6 @@ class AlphaZeroTrainer:
             eta_min=self.train_config.min_lr,
         )
         self.buffer = ReplayBuffer(capacity=self.train_config.buffer_capacity)
-        self._sp_val_buffer = ReplayBuffer(capacity=2000)
         self._rng = random.Random(self.train_config.seed)
         self.iteration = 0
         self.total_games_played = 0
@@ -411,81 +442,32 @@ class AlphaZeroTrainer:
         self._stop_requested = True
 
     @torch.no_grad()
-    def _evaluate_selfplay_val_buffer(self) -> tuple[float, float]:
-        """Evaluate ``self.best_model`` on held-out self-play games (policy CE, value loss)."""
-        samples = self._sp_val_buffer._ordered_items()
+    def _evaluate_samples_loss(
+        self, model: HiveGNN, samples: list[TrainingSample]
+    ) -> tuple[float, float]:
+        """Evaluate ``model`` in eval mode on ``samples`` returning ``(policy_kl, value_loss)``."""
         if not samples:
             return 0.0, 0.0
-        eval_model = copy.deepcopy(self.best_model).to(self.train_device)
-        eval_model.eval()
+        was_training = model.training
+        model.eval()
         bs = max(1, self.train_config.batch_size)
-        pol_num = 0.0
-        pol_den = 0.0
-        val_sum = 0.0
+        kl_num = 0.0
+        kl_den = 0.0
+        val_num = 0.0
         n_total = 0
         for start in range(0, len(samples), bs):
             chunk = samples[start : start + bs]
-            batch = collate_graph_batch(
-                [s.encoded_graph for s in chunk],
-                [s.encoded_actions for s in chunk],
-            ).to(self.train_device)
-            flat_logits, pred_values, wdl_logits = eval_model.forward_training(batch)
-            target_values = torch.tensor(
-                [s.value_target for s in chunk], dtype=torch.float32, device=self.train_device
-            )
-            if eval_model.config.use_wdl_value_head and wdl_logits is not None:
-                wdl_classes = [
-                    int(wdl)
-                    if (wdl := getattr(s, "outcome_wdl", None)) is not None
-                    else (2 if s.value_target > 1e-6 else (0 if s.value_target < -1e-6 else 1))
-                    for s in chunk
-                ]
-                v_loss = F.cross_entropy(
-                    wdl_logits.float(),
-                    torch.tensor(wdl_classes, dtype=torch.int64, device=self.train_device),
-                    reduction="sum",
-                )
-            else:
-                v_loss = F.mse_loss(pred_values.float(), target_values, reduction="sum")
-            val_sum += float(v_loss.item())
+            _ce, kl, v_loss, pw_sum = _compute_batch_losses(model, chunk, self.train_device)
+            pw_val = float(pw_sum.item())
+            kl_num += float(kl.item()) * pw_val
+            kl_den += pw_val
+            val_num += float(v_loss.item()) * len(chunk)
             n_total += len(chunk)
-
-            flat_pi = torch.from_numpy(
-                np.concatenate([s.policy_target for s in chunk], axis=0)
-            ).to(device=self.train_device, dtype=torch.float32)
-            c_bs = batch.batch_size
-            max_a = max(batch.action_counts)
-            counts = torch.tensor(batch.action_counts, dtype=torch.int64, device=self.train_device)
-            offsets = torch.cumsum(counts, dim=0) - counts
-            pos_in_graph = (
-                torch.arange(flat_logits.shape[0], device=self.train_device)
-                - offsets[batch.action_batch]
-            )
-            padded_logits = torch.full(
-                (c_bs, max_a), float("-inf"), dtype=torch.float32, device=self.train_device
-            )
-            padded_logits[batch.action_batch, pos_in_graph] = flat_logits.float()
-            padded_pi = torch.zeros(
-                (c_bs, max_a), dtype=torch.float32, device=self.train_device
-            )
-            padded_pi[batch.action_batch, pos_in_graph] = flat_pi
-            valid_mask = torch.zeros(
-                (c_bs, max_a), dtype=torch.bool, device=self.train_device
-            )
-            valid_mask[batch.action_batch, pos_in_graph] = True
-            log_probs = F.log_softmax(padded_logits, dim=-1)
-            safe_lp = torch.where(valid_mask, log_probs, torch.zeros_like(log_probs))
-            per_pol = -(padded_pi * safe_lp).sum(dim=-1)
-            pw = torch.tensor(
-                [float(getattr(s, "policy_weight", 1.0)) for s in chunk],
-                dtype=torch.float32,
-                device=self.train_device,
-            )
-            pol_num += float((per_pol * pw).sum().item())
-            pol_den += float(pw.sum().item())
+        if was_training:
+            model.train()
         return (
-            round(pol_num / max(1e-6, pol_den), 4) if pol_den > 0.0 else 0.0,
-            round(val_sum / max(1, n_total), 4),
+            round(kl_num / max(1e-6, kl_den), 4) if kl_den > 0.0 else 0.0,
+            round(val_num / max(1, n_total), 4),
         )
 
     def _sync_ema_from_model(self) -> None:
@@ -566,6 +548,7 @@ class AlphaZeroTrainer:
         batch_size: int | None = None,
         distill_ratio: float = 0.50,
         update_best: bool | None = None,
+        sync_ema: bool = True,
     ) -> dict[str, float]:
         """Run a self-play + high-Elo distillation warmup pass.
 
@@ -609,11 +592,12 @@ class AlphaZeroTrainer:
             pol_sum += stats["policy_loss"]
             val_sum += stats["value_loss"]
 
+        if sync_ema:
+            self._sync_ema_from_model()
         should_update_best = (
             (self.train_config.arena_games <= 0) if update_best is None else update_best
         )
         if should_update_best:
-            self._sync_ema_from_model()
             self.best_model = copy.deepcopy(self.model).to("cpu")
             self.best_model.eval()
             self.best_model_iteration = self.iteration
@@ -931,8 +915,11 @@ class AlphaZeroTrainer:
         t_val0 = time.perf_counter()
         validation_result: ValidationResult | None = None
         raw_validation_result: ValidationResult | None = None
-        sp_val_policy_loss: float | None = None
+        ema_validation_result: ValidationResult | None = None
+        sp_val_policy_kl: float | None = None
         sp_val_value_loss: float | None = None
+        sp_train_eval_policy_kl: float | None = None
+        sp_train_eval_value_loss: float | None = None
         if (
             self._val_samples
             and self.train_config.val_every > 0
@@ -949,15 +936,28 @@ class AlphaZeroTrainer:
                     self._val_samples,
                     device=self.train_device,
                 )
+            if (
+                self.ema_model is not None
+                and arena_result is not None
+                and not arena_result.promoted
+            ):
+                ema_validation_result = evaluate_validation_set(
+                    self.ema_model,
+                    self._val_samples,
+                    device=self.train_device,
+                )
         if (
             self.train_config.selfplay_val_games > 0
             and self.train_config.val_every > 0
             and self.iteration % self.train_config.val_every == 0
         ):
-            sp_val_seed = base_seed + 5_000_000
+            # Independent seed stream (never collides with training self-play seeds)
+            sp_val_seed = (
+                self.train_config.seed * 7919 + 1_000_000_000 + self.iteration * 10_000
+            )
             if gpu_pool is not None:
                 val_sp_samples, _, _ = gpu_pool.generate(
-                    self.best_model,
+                    sp_source,
                     num_games=self.train_config.selfplay_val_games,
                     config=iter_sp_cfg,
                     device=self.train_device,
@@ -965,7 +965,7 @@ class AlphaZeroTrainer:
                 )
             elif pool is not None:
                 val_sp_samples, _, _ = pool.generate(
-                    self.best_model,
+                    sp_source,
                     num_games=self.train_config.selfplay_val_games,
                     config=iter_sp_cfg,
                     base_seed=sp_val_seed,
@@ -973,15 +973,21 @@ class AlphaZeroTrainer:
             else:
                 with SelfPlayPool(num_workers=self.train_config.num_workers) as temp_pool:
                     val_sp_samples, _, _ = temp_pool.generate(
-                        self.best_model,
+                        sp_source,
                         num_games=self.train_config.selfplay_val_games,
                         config=iter_sp_cfg,
                         base_seed=sp_val_seed,
                     )
             if val_sp_samples:
-                self._sp_val_buffer.extend(val_sp_samples)
-            if len(self._sp_val_buffer) > 0:
-                sp_val_policy_loss, sp_val_value_loss = self._evaluate_selfplay_val_buffer()
+                # Score raw self.model on fresh held-out games vs a matched replay sample
+                sp_val_policy_kl, sp_val_value_loss = self._evaluate_samples_loss(
+                    self.model, val_sp_samples
+                )
+                if len(self.buffer) > 0:
+                    matched_buf = self.buffer.sample(len(val_sp_samples), rng=self._rng)
+                    sp_train_eval_policy_kl, sp_train_eval_value_loss = (
+                        self._evaluate_samples_loss(self.model, matched_buf)
+                    )
         val_seconds = time.perf_counter() - t_val0
 
         t_bm0 = time.perf_counter()
@@ -1058,8 +1064,11 @@ class AlphaZeroTrainer:
             benchmark_result=benchmark_result,
             validation_result=validation_result,
             raw_validation_result=raw_validation_result,
-            sp_val_policy_loss=sp_val_policy_loss,
+            ema_validation_result=ema_validation_result,
+            sp_val_policy_kl=sp_val_policy_kl,
             sp_val_value_loss=sp_val_value_loss,
+            sp_train_eval_policy_kl=sp_train_eval_policy_kl,
+            sp_train_eval_value_loss=sp_train_eval_value_loss,
         )
 
         if self.train_config.checkpoint_dir is not None:
