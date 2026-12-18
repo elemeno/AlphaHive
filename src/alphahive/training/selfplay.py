@@ -33,7 +33,7 @@ class SelfPlayConfig:
     c_puct: float = 1.5
     fpu_reduction: float = 0.1
     dirichlet_alpha: float = 0.3
-    dirichlet_alpha_scale: float | None = 10.0
+    dirichlet_alpha_scale: float | None = None
     dirichlet_epsilon: float = 0.25
     temp_threshold_plies: int = 16
     opening_temperature: float = 1.0

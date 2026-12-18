@@ -277,3 +277,45 @@ def test_seed_cache_respects_changing_exclude_game_ids(tmp_path: Path) -> None:
         jsonl, cfg, random.Random(1), losses_only=True, exclude_game_ids={"only-game-1"}
     )
     assert st2 is None
+
+
+def test_ring_buffer_growing_capacity_evicts_oldest_not_newest(tmp_path: Path) -> None:
+    st = _make_state_at_ply(1)
+    g = encode_state(st)
+    acts = st.legal_actions()
+    a = encode_actions(g, acts)
+    pi = np.full(len(acts), 1.0 / len(acts), dtype=np.float32)
+
+    buf = ReplayBuffer(capacity=4)
+    for v in range(6):  # writes 0..5 -> ring holds [4, 5, 2, 3] with pos=2
+        buf.add(TrainingSample(g, a, pi, float(v)))
+    out = buf.save(tmp_path / "grow.pkl")
+
+    grown = ReplayBuffer.load(out, capacity_override=6)
+    for v in (6, 7, 8):
+        grown.add(TrainingSample(g, a, pi, float(v)))
+    assert [int(s.value_target) for s in grown._ordered_items()] == [3, 4, 5, 6, 7, 8]
+
+
+def test_small_policy_weight_sum_normalizes_without_underscaling() -> None:
+    torch.manual_seed(5)
+    m1 = HiveGNN(GNNConfig(hidden_dim=16, num_layers=1))
+    m2 = copy.deepcopy(m1)
+    st = _make_state_at_ply(2)
+    g = encode_state(st)
+    acts = st.legal_actions()
+    a = encode_actions(g, acts)
+    pi = np.full(len(acts), 1.0 / len(acts), dtype=np.float32)
+
+    # Batch with total policy_weight = 0.25 should give the exact same policy loss as weight = 1.0
+    s_small = [
+        TrainingSample(g, a, pi, 1.0, policy_weight=0.25),
+        TrainingSample(g, a, pi, -1.0, policy_weight=0.0),
+    ]
+    s_unit = [
+        TrainingSample(g, a, pi, 1.0, policy_weight=1.0),
+        TrainingSample(g, a, pi, -1.0, policy_weight=0.0),
+    ]
+    st1 = train_step(m1, torch.optim.SGD(m1.parameters(), lr=0.01), s_small, "cpu")
+    st2 = train_step(m2, torch.optim.SGD(m2.parameters(), lr=0.01), s_unit, "cpu")
+    assert abs(st1["policy_loss"] - st2["policy_loss"]) < 1e-5

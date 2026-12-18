@@ -99,18 +99,24 @@ class ReplayBuffer:
 
     @classmethod
     def load(cls, path: str | Path, *, capacity_override: int | None = None) -> ReplayBuffer:
-        """Load a persisted replay buffer from disk, preserving ring layout when capacity matches."""
+        """Load a persisted replay buffer from disk.
+
+        Preserves exact physical ring layout when ``len(items) == capacity`` for
+        deterministic resume; rotates to chronological oldest-first order whenever
+        growing or shrinking capacity so FIFO eviction always drops oldest items first.
+        """
         with Path(path).open("rb") as fh:
             data = pickle.load(fh)
         cap = capacity_override if capacity_override is not None else int(data["capacity"])
-        items = data["items"]
+        items = list(data["items"])
         buf = cls(capacity=cap)
-        if "pos" in data and len(items) <= cap:
-            buf._items = list(items)
-            buf._pos = int(data["pos"]) % cap if len(items) == cap else 0
+        if "pos" in data and len(items) == cap:
+            buf._items = items
+            buf._pos = int(data["pos"]) % cap
         else:
             if "pos" in data and len(items) > 0:
                 pos = int(data["pos"]) % len(items)
-                items = items[pos:] + items[:pos]
+                if pos > 0:
+                    items = items[pos:] + items[:pos]
             buf.extend(items)
         return buf

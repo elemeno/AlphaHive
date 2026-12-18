@@ -119,8 +119,8 @@ def main() -> None:
     parser.add_argument(
         "--dirichlet-alpha-scale",
         type=float,
-        default=10.0,
-        help="Dynamic root Dirichlet alpha scale (clamp(scale / num_legal, 0.03, 1.0); 0 uses fixed 0.3)",
+        default=0.0,
+        help="Opt-in dynamic root Dirichlet alpha scale (e.g. 10.0 -> clamp(scale/num_legal, 0.03, 1.0); 0 uses fixed 0.3)",
     )
     parser.add_argument(
         "--sharp-full-search-prob",
@@ -152,7 +152,7 @@ def main() -> None:
         "--ema-decay",
         type=float,
         default=0.0,
-        help="Exponential moving average decay for self-play/eval weights (e.g. 0.99; 0.0 disables)",
+        help="Per-iteration exponential moving average decay for self-play/eval weights (e.g. 0.85-0.95; 0.0 disables)",
     )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--buffer-capacity", type=int, default=50_000, help="Replay buffer max samples (default: 50000)")
@@ -366,6 +366,12 @@ def main() -> None:
     parser.add_argument("--val-max-samples", type=int, default=2000)
     parser.add_argument("--val-every", type=int, default=1, help="Run held-out validation every N iters (default: 1)")
     parser.add_argument(
+        "--selfplay-val-games",
+        type=int,
+        default=0,
+        help="Opt-in whole held-out self-play games generated per --val-every iters for direct overfitting tracking",
+    )
+    parser.add_argument(
         "--exclude-game-ids",
         type=str,
         default=None,
@@ -378,6 +384,13 @@ def main() -> None:
         help="Resume from latest_state.pt + replay_buffer.pkl in --checkpoint-dir if present",
     )
     args = parser.parse_args()
+
+    if args.wdl_value_head and args.value_discount < 1.0:
+        print(
+            "Warning: --wdl-value-head trains on exact categorical outcomes (outcome_wdl), "
+            "so --value-discount does not affect the WDL value loss.",
+            flush=True,
+        )
 
     model = HiveGNN(
         GNNConfig(
@@ -441,6 +454,7 @@ def main() -> None:
             val_fraction=args.val_fraction,
             val_max_samples=args.val_max_samples,
             val_every=args.val_every,
+            selfplay_val_games=args.selfplay_val_games,
             exclude_game_ids_path=args.exclude_game_ids,
             target_vs_heuristic=args.target_vs_heuristic,
             checkpoint_dir=args.checkpoint_dir,

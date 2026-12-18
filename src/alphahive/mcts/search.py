@@ -20,7 +20,7 @@ class MCTSConfig:
     c_puct: float = 1.5
     fpu_reduction: float = 0.1
     dirichlet_alpha: float = 0.3
-    dirichlet_alpha_scale: float | None = 10.0  # If > 0, use clamp(scale / num_legal, 0.03, 1.0)
+    dirichlet_alpha_scale: float | None = None  # Opt-in: if > 0, use clamp(scale / num_legal, 0.03, 1.0)
     dirichlet_epsilon: float = 0.0
     temperature: float = 0.0
     eval_batch_size: int = 1
