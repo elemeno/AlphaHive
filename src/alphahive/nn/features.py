@@ -14,7 +14,8 @@ from alphahive.core.types import ALL_DIRECTIONS, Action, ActionType, Coord, Piec
 NUM_PIECE_TYPES = len(PieceType)  # 8 (5 base + 3 expansion slots)
 NUM_DIRECTIONS = 6
 NODE_FEAT_DIM = 22  # 21 base features + 1 Pillbug is_stunned feature
-GLOBAL_FEAT_DIM = 23  # 22 base features + 1 plies_remaining fraction toward max_plies cap
+GLOBAL_FEAT_DIM = 23  # 22 base features + 1 plies_remaining fraction toward nominal 200-ply horizon
+NOMINAL_HORIZON_PLIES = 200
 
 # Action kind codes for graph-native policy head
 ACTION_KIND_PLACE = 0
@@ -197,11 +198,9 @@ def encode_state(state: GameState) -> EncodedGraph:
         if opp_q_node is not None
         else 0.0
     )
-    max_plies = state.config.max_plies
-    if max_plies is not None and max_plies > 0:
-        global_feats[22] = max(0.0, float(max_plies - state.ply)) / float(max_plies)
-    else:
-        global_feats[22] = 1.0
+    # Shared 200-ply nominal horizon across training, distillation, and live play
+    # (prevents train/serve skew when bot/CLI/web run with max_plies=None).
+    global_feats[22] = max(0.0, 1.0 - float(state.ply) / float(NOMINAL_HORIZON_PLIES))
 
     return EncodedGraph(
         node_features=node_feats,

@@ -7,7 +7,9 @@ and CPU without C++ extension dependencies.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -37,6 +39,30 @@ class GNNConfig:
     node_feat_dim: int = NODE_FEAT_DIM
     global_feat_dim: int = GLOBAL_FEAT_DIM
     use_wdl_value_head: bool = False
+
+
+def gnn_config_from_dict(
+    cfg_dict: Mapping[str, Any],
+    state_dict: Mapping[str, torch.Tensor] | None = None,
+) -> GNNConfig:
+    """Reconstruct ``GNNConfig`` with backwards-compatible inference for legacy checkpoints."""
+    d: dict[str, Any] = dict(cfg_dict)
+    if "node_feat_dim" not in d:
+        if state_dict is not None and "node_encoder.0.weight" in state_dict:
+            d["node_feat_dim"] = int(state_dict["node_encoder.0.weight"].shape[1])
+        else:
+            d["node_feat_dim"] = 21
+    if "global_feat_dim" not in d:
+        if state_dict is not None and "global_encoder.0.weight" in state_dict:
+            d["global_feat_dim"] = int(state_dict["global_encoder.0.weight"].shape[1])
+        else:
+            d["global_feat_dim"] = 22
+    if "use_wdl_value_head" not in d:
+        if state_dict is not None and "value_head.2.weight" in state_dict:
+            d["use_wdl_value_head"] = int(state_dict["value_head.2.weight"].shape[0]) == 3
+        else:
+            d["use_wdl_value_head"] = False
+    return GNNConfig(**d)
 
 
 class PerGraphMultiHeadAttention(nn.Module):

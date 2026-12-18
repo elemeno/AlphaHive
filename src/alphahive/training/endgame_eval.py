@@ -34,7 +34,7 @@ from alphahive.core.state import GameState
 from alphahive.core.types import ORIGIN, Action, Color, GameConfig, GameResult
 from alphahive.mcts.search import MCTS, MCTSConfig
 from alphahive.nn.evaluator import NeuralEvaluator, get_best_device
-from alphahive.nn.model import GNNConfig, HiveGNN
+from alphahive.nn.model import GNNConfig, HiveGNN, gnn_config_from_dict
 from alphahive.training.seed_games import _parse_piece_type, _parse_ref
 
 
@@ -437,8 +437,8 @@ def evaluate_checkpoint_endgames(
 
 
 def load_model_from_checkpoint(checkpoint_path: str | Path) -> tuple[HiveGNN, dict[str, object]]:
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    gnn_cfg = GNNConfig(**ckpt["gnn_config"])
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    gnn_cfg = gnn_config_from_dict(ckpt["gnn_config"], ckpt.get("model_state_dict"))
     model = HiveGNN(gnn_cfg)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()

@@ -183,6 +183,10 @@ def load_validation_samples(
                 elif not is_validation_game_id(gid, val_fraction=val_fraction, salt=salt):
                     continue
 
+                # Record every game ID in the validation split before rating/stage filtering
+                # so lower-rated validation-bucket games cannot leak into distillation/seeding.
+                heldout_game_ids.add(gid)
+
                 stage = str(record.get("stage") or "").strip().lower()
                 if wanted_stages and stage not in wanted_stages:
                     continue

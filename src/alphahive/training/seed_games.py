@@ -277,9 +277,17 @@ def load_seed_candidates(
     return candidates
 
 
-# Per-process cache keyed by filter parameters + file mtime_ns
+# Per-process cache keyed by filter parameters + exclusion set + file mtime_ns
 _CACHE: dict[
-    tuple[str, tuple[bool, bool, bool], bool, float, tuple[str, ...], bool],
+    tuple[
+        str,
+        tuple[bool, bool, bool],
+        bool,
+        float,
+        tuple[str, ...],
+        frozenset[str],
+        bool,
+    ],
     tuple[int, list[SeedCandidate]],
 ] = {}
 
@@ -292,6 +300,7 @@ def sample_seed_state(
     losses_only: bool = True,
     min_rating: float = 0.0,
     exclude_stages: Sequence[str] = (),
+    exclude_game_ids: set[str] | frozenset[str] | None = None,
     endgame_only: bool = False,
     runway_plies: int = 80,
 ) -> GameState | None:
@@ -302,12 +311,14 @@ def sample_seed_state(
 
     mtime_ns = path.stat().st_mtime_ns
     excl_key = tuple(sorted(s.strip().lower() for s in exclude_stages if s and s.strip()))
+    excl_ids_key = frozenset(exclude_game_ids) if exclude_game_ids else frozenset()
     key = (
         str(path.resolve()),
         (config.include_mosquito, config.include_ladybug, config.include_pillbug),
         losses_only,
         float(min_rating),
         excl_key,
+        excl_ids_key,
         endgame_only,
     )
     cached = _CACHE.get(key)
@@ -320,6 +331,7 @@ def sample_seed_state(
             losses_only=losses_only,
             min_rating=min_rating,
             exclude_stages=excl_key,
+            exclude_game_ids=excl_ids_key or None,
             endgame_only=endgame_only,
         )
         _CACHE[key] = (mtime_ns, candidates)

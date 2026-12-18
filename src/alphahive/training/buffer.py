@@ -15,13 +15,14 @@ from alphahive.nn.features import EncodedActions, EncodedGraph
 
 @dataclass(slots=True)
 class TrainingSample:
-    """One training example ``(graph, legal_actions, pi, z, policy_weight)`` from self-play."""
+    """One training example ``(graph, legal_actions, pi, z, policy_weight, outcome_wdl)``."""
 
     encoded_graph: EncodedGraph
     encoded_actions: EncodedActions
-    policy_target: np.ndarray  # (num_legal_actions,) float32 summing to 1.0
-    value_target: float        # -1.0, 0.0, or +1.0 from current_player's perspective
-    policy_weight: float = 1.0 # 1.0 on full-search turns, 0.0 on fast-search value-only turns
+    policy_target: np.ndarray      # (num_legal_actions,) float32 summing to 1.0
+    value_target: float            # -1.0..+1.0 (possibly discounted) from current_player's perspective
+    policy_weight: float = 1.0     # 1.0 on full-search turns, 0.0 on fast-search value-only turns
+    outcome_wdl: int | None = None # Exact game outcome: 0=loss, 1=draw, 2=win (None for legacy)
 
     def __setstate__(self, state: object) -> None:
         if isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
@@ -34,6 +35,8 @@ class TrainingSample:
             setattr(self, k, v)
         if "policy_weight" not in slot_state:
             self.policy_weight = 1.0
+        if "outcome_wdl" not in slot_state:
+            self.outcome_wdl = None
 
 
 class ReplayBuffer:
@@ -77,13 +80,17 @@ class ReplayBuffer:
         return r.sample(self._items, k)
 
     def save(self, path: str | Path) -> Path:
-        """Atomically persist the replay buffer to disk."""
+        """Atomically persist the replay buffer (including ring write pointer for exact resume)."""
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_suffix(out.suffix + ".tmp")
         with tmp.open("wb") as fh:
             pickle.dump(
-                {"capacity": self.capacity, "items": self._ordered_items()},
+                {
+                    "capacity": self.capacity,
+                    "items": list(self._items),
+                    "pos": self._pos,
+                },
                 fh,
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
@@ -92,10 +99,18 @@ class ReplayBuffer:
 
     @classmethod
     def load(cls, path: str | Path, *, capacity_override: int | None = None) -> ReplayBuffer:
-        """Load a persisted replay buffer from disk."""
+        """Load a persisted replay buffer from disk, preserving ring layout when capacity matches."""
         with Path(path).open("rb") as fh:
             data = pickle.load(fh)
         cap = capacity_override if capacity_override is not None else int(data["capacity"])
+        items = data["items"]
         buf = cls(capacity=cap)
-        buf.extend(data["items"])
+        if "pos" in data and len(items) <= cap:
+            buf._items = list(items)
+            buf._pos = int(data["pos"]) % cap if len(items) == cap else 0
+        else:
+            if "pos" in data and len(items) > 0:
+                pos = int(data["pos"]) % len(items)
+                items = items[pos:] + items[:pos]
+            buf.extend(items)
         return buf

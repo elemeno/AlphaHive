@@ -33,6 +33,8 @@ class LadderMatchResult:
     score: float
     paired_se: float | None = None
     elo_diff: float = 0.0
+    elo_ci95_low: float | None = None
+    elo_ci95_high: float | None = None
 
 
 @dataclass(slots=True)
@@ -162,6 +164,7 @@ def evaluate_against_baselines(
                     paired_openings=paired_openings,
                     opening_plies=opening_plies,
                 )
+                se = l_stats.paired_se
                 ladder_out.append(
                     LadderMatchResult(
                         label=label,
@@ -169,12 +172,18 @@ def evaluate_against_baselines(
                         losses=l_stats.agent_b_wins,
                         draws=l_stats.draws,
                         score=round(l_stats.score_rate, 4),
-                        paired_se=(
-                            round(l_stats.paired_se, 4)
-                            if l_stats.paired_se is not None
+                        paired_se=round(se, 4) if se is not None else None,
+                        elo_diff=score_to_elo_diff(l_stats.score_rate),
+                        elo_ci95_low=(
+                            score_to_elo_diff(l_stats.score_rate - 1.96 * se)
+                            if se is not None
                             else None
                         ),
-                        elo_diff=score_to_elo_diff(l_stats.score_rate),
+                        elo_ci95_high=(
+                            score_to_elo_diff(l_stats.score_rate + 1.96 * se)
+                            if se is not None
+                            else None
+                        ),
                     )
                 )
 
@@ -271,9 +280,14 @@ def main() -> None:
     )
     for lr in res.ladder_results:
         se_str = f" ±{lr.paired_se * 100:.1f}%" if lr.paired_se is not None else ""
+        ci_str = (
+            f" [{lr.elo_ci95_low:+.0f}, {lr.elo_ci95_high:+.0f}]"
+            if lr.elo_ci95_low is not None and lr.elo_ci95_high is not None
+            else ""
+        )
         print(
             f"  vs {lr.label:<30s}: {lr.wins}W-{lr.losses}L-{lr.draws}D | "
-            f"score={lr.score * 100:.1f}%{se_str} | elo={lr.elo_diff:+.1f}"
+            f"score={lr.score * 100:.1f}%{se_str} | elo={lr.elo_diff:+.1f}{ci_str}"
         )
 
 

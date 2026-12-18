@@ -26,7 +26,7 @@ from alphahive.core.types import Action, ActionType, Color, GameConfig
 from alphahive.engine.pdf_renderer import render_puzzles_pdf
 from alphahive.mcts.search import MCTS, MCTSConfig, MCTSNode
 from alphahive.nn.evaluator import NeuralEvaluator
-from alphahive.nn.model import GNNConfig, HiveGNN
+from alphahive.nn.model import GNNConfig, HiveGNN, gnn_config_from_dict
 from alphahive.training.trainer import load_checkpoint
 from alphahive.web.serializer import serialize_state
 
@@ -401,7 +401,7 @@ def _screen_games_worker(
         mode,
     ) = args
     torch.set_num_threads(1)
-    model = HiveGNN(GNNConfig(**gnn_cfg_dict))
+    model = HiveGNN(gnn_config_from_dict(gnn_cfg_dict, state_dict))
     model.load_state_dict(state_dict)
     model.eval()
     evaluator = NeuralEvaluator(model, device="cpu")
@@ -437,7 +437,7 @@ def _verify_batch_worker(
     """Top-level picklable worker for parallel Stage-2 deep verification."""
     gnn_cfg_dict, state_dict, cand_specs, verify_sims, mode = args
     torch.set_num_threads(1)
-    model = HiveGNN(GNNConfig(**gnn_cfg_dict))
+    model = HiveGNN(gnn_config_from_dict(gnn_cfg_dict, state_dict))
     model.load_state_dict(state_dict)
     model.eval()
     evaluator = NeuralEvaluator(model, device="cpu")

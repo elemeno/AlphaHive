@@ -26,7 +26,8 @@ class SelfPlayConfig:
     num_simulations: int = 80
     fast_simulations: int = 16
     full_search_prob: float = 1.0  # Set < 1.0 (e.g. 0.25) for KataGo playout cap randomization
-    record_fast_search_value: bool = True  # Keep fast-search turns for value loss with policy_weight=0.0
+    record_fast_search_value: bool = False  # Opt-in: keep fast-search turns for value loss (policy_weight=0.0)
+    fast_value_sample_prob: float = 1.0     # Subsample probability when record_fast_search_value=True
     reuse_tree: bool = True
     eval_batch_size: int = 1  # Set > 1 (e.g. 8) for Virtual-Loss batched MCTS
     c_puct: float = 1.5
@@ -46,6 +47,7 @@ class SelfPlayConfig:
     seed_losses_only: bool = True
     seed_min_rating: float = 0.0
     seed_exclude_stages: tuple[str, ...] = ()
+    seed_exclude_game_ids: frozenset[str] = frozenset()
     seed_endgame_only: bool = False
     seed_full_search_prob: float | None = None
     seed_runway_plies: int = 80
@@ -158,6 +160,7 @@ def run_self_play_game(
                 losses_only=cfg.seed_losses_only,
                 min_rating=cfg.seed_min_rating,
                 exclude_stages=cfg.seed_exclude_stages,
+                exclude_game_ids=cfg.seed_exclude_game_ids or None,
                 endgame_only=cfg.seed_endgame_only,
                 runway_plies=cfg.seed_runway_plies,
             )
@@ -172,6 +175,7 @@ def run_self_play_game(
                 losses_only=False,
                 min_rating=cfg.endgame_seed_min_rating,
                 exclude_stages=cfg.endgame_seed_exclude_stages,
+                exclude_game_ids=cfg.seed_exclude_game_ids or None,
                 endgame_only=True,
                 runway_plies=cfg.seed_runway_plies,
             )
@@ -255,7 +259,11 @@ def run_self_play_game(
             add_dirichlet_noise=is_full_search,
         )
 
-        if is_full_search or cfg.record_fast_search_value:
+        keep_fast_value = (
+            cfg.record_fast_search_value
+            and (cfg.fast_value_sample_prob >= 1.0 or rng.random() < cfg.fast_value_sample_prob)
+        )
+        if is_full_search or keep_fast_value:
             enc_graph = encode_state(state)
             enc_actions = encode_actions(enc_graph, legal_actions)
             pi_vec = np.array([pi_map.get(a, 0.0) for a in legal_actions], dtype=np.float32)
@@ -307,17 +315,21 @@ def run_self_play_game(
     result = state.result()
     final_ply = state.ply
     discount = cfg.value_discount
-    samples = [
-        TrainingSample(
-            encoded_graph=g,
-            encoded_actions=a,
-            policy_target=pi,
-            value_target=(
-                _outcome_for_player(result, player)
-                * (discount ** max(0, final_ply - sample_ply) if discount < 1.0 else 1.0)
-            ),
-            policy_weight=pw,
+    samples = []
+    for g, a, pi, player, sample_ply, pw in pending:
+        raw_z = _outcome_for_player(result, player)
+        outcome_wdl = 2 if raw_z > 0.0 else (0 if raw_z < 0.0 else 1)
+        samples.append(
+            TrainingSample(
+                encoded_graph=g,
+                encoded_actions=a,
+                policy_target=pi,
+                value_target=(
+                    raw_z
+                    * (discount ** max(0, final_ply - sample_ply) if discount < 1.0 else 1.0)
+                ),
+                policy_weight=pw,
+                outcome_wdl=outcome_wdl,
+            )
         )
-        for g, a, pi, player, sample_ply, pw in pending
-    ]
     return samples, result, state.ply

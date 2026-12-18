@@ -194,12 +194,14 @@ def load_distillation_samples(
                                 pi[act_idx] += np.float32(1.0 - eps)
                                 raw_z = _outcome_for_color(result, mover)
                                 z = raw_z * (discount ** (total_plies - ply_idx))
+                                outcome_wdl = 2 if raw_z > 0.0 else (0 if raw_z < 0.0 else 1)
                                 game_samples.append(
                                     TrainingSample(
                                         encoded_graph=enc_graph,
                                         encoded_actions=enc_actions,
                                         policy_target=pi,
                                         value_target=float(z),
+                                        outcome_wdl=outcome_wdl,
                                     )
                                 )
 

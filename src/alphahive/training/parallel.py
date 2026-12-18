@@ -19,7 +19,7 @@ from alphahive.engine.playout import MatchStats, play_game
 from alphahive.mcts.evaluator import HeuristicEvaluator
 from alphahive.mcts.search import MCTSAgent, MCTSConfig
 from alphahive.nn.evaluator import NeuralEvaluator
-from alphahive.nn.model import GNNConfig, HiveGNN
+from alphahive.nn.model import GNNConfig, HiveGNN, gnn_config_from_dict
 from alphahive.training.buffer import TrainingSample
 from alphahive.training.selfplay import SelfPlayConfig, run_self_play_game
 
@@ -77,7 +77,7 @@ def _build_agent(spec: AgentSpec, seed: int) -> Agent:
         )
     if spec.kind == "neural":
         assert spec.gnn_config is not None and spec.state_dict is not None
-        model = HiveGNN(GNNConfig(**spec.gnn_config)).to(spec.device)
+        model = HiveGNN(gnn_config_from_dict(spec.gnn_config, spec.state_dict)).to(spec.device)
         model.load_state_dict(spec.state_dict)
         model.eval()
         return MCTSAgent(
@@ -202,7 +202,7 @@ def _self_play_worker(
     # Prevent PyTorch OpenMP thread oversubscription across worker processes
     torch.set_num_threads(1)
 
-    model = HiveGNN(GNNConfig(**gnn_cfg_dict)).to(sp_config.mcts_device)
+    model = HiveGNN(gnn_config_from_dict(gnn_cfg_dict, state_dict)).to(sp_config.mcts_device)
     model.load_state_dict(state_dict)
     model.eval()
 

@@ -59,14 +59,25 @@ class TestTreeReuseAndPlayoutCap:
         )
         samples, _, plies = run_self_play_game(model, config=cfg, seed=123)
         assert plies == 18 or plies > 0
-        # All turns are recorded for value training, while only full-search turns get policy_weight > 0
-        assert len(samples) == plies
-        full_count = sum(1 for s in samples if s.policy_weight > 0.0)
-        fast_count = sum(1 for s in samples if s.policy_weight == 0.0)
-        assert 0 < full_count < plies
-        assert fast_count > 0
+        # Default record_fast_search_value=False records only full-search turns
+        assert len(samples) < plies
         for s in samples:
+            assert s.policy_weight == 1.0
             assert abs(float(s.policy_target.sum()) - 1.0) < 1e-5
+
+        # Opt-in record_fast_search_value=True retains fast-search turns with policy_weight=0.0
+        cfg_fast = SelfPlayConfig(
+            num_simulations=10,
+            fast_simulations=3,
+            full_search_prob=0.35,
+            record_fast_search_value=True,
+            reuse_tree=True,
+            max_plies=18,
+        )
+        samples_fast, _, plies_fast = run_self_play_game(model, config=cfg_fast, seed=123)
+        assert len(samples_fast) == plies_fast
+        assert 0 < sum(1 for s in samples_fast if s.policy_weight > 0.0) < plies_fast
+        assert sum(1 for s in samples_fast if s.policy_weight == 0.0) > 0
 
 
 class TestParallelSelfPlayAndTelemetry:

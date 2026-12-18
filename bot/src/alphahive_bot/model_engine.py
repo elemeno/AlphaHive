@@ -20,7 +20,7 @@ from alphahive.core.state import GameState
 from alphahive.core.types import Action, Color, GameResult, PieceType
 from alphahive.mcts.search import MCTS, MCTSConfig, MCTSNode
 from alphahive.nn.evaluator import NeuralEvaluator, get_best_device
-from alphahive.nn.model import GNNConfig, HiveGNN
+from alphahive.nn.model import GNNConfig, HiveGNN, gnn_config_from_dict
 
 logger = logging.getLogger(__name__)
 
@@ -274,12 +274,7 @@ def load_model_checkpoint(
             f"Invalid checkpoint format in {ckpt_path}: expected 'gnn_config' and 'model_state_dict'"
         )
 
-    cfg_dict = dict(payload["gnn_config"])
-    # Legacy pre-Pillbug checkpoints omitted node_feat_dim (originally 21 features).
-    if "node_feat_dim" not in cfg_dict:
-        cfg_dict["node_feat_dim"] = 21
-
-    cfg = GNNConfig(**cfg_dict)
+    cfg = gnn_config_from_dict(payload["gnn_config"], payload.get("model_state_dict"))
     model = HiveGNN(cfg).to(dev)
     model.load_state_dict(payload["model_state_dict"])
     model.eval()

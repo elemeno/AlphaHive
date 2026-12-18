@@ -161,3 +161,119 @@ def test_ring_replay_buffer_fifo_eviction_and_save_load(tmp_path: Path) -> None:
     out = buf.save(tmp_path / "buf.pkl")
     loaded = ReplayBuffer.load(out)
     assert [s.value_target for s in loaded._ordered_items()] == [3.0, 4.0, 5.0]
+
+    # Sampling with identical RNG seed produces exact same sequence after wraparound save/load
+    import random
+
+    r1 = random.Random(999)
+    r2 = random.Random(999)
+    for _ in range(5):
+        b1 = [s.value_target for s in buf.sample(2, rng=r1)]
+        b2 = [s.value_target for s in loaded.sample(2, rng=r2)]
+        assert b1 == b2
+
+
+def test_plies_remaining_is_consistent_between_training_and_uncapped_play() -> None:
+    s_train = _make_state_at_ply(40, max_plies=200)
+    s_play = GameState(GameConfig(max_plies=None))
+    rng = np.random.default_rng(42 + 40)
+    for _ in range(40):
+        if s_play.is_terminal:
+            break
+        acts = s_play.legal_actions()
+        s_play.apply_action(acts[int(rng.integers(0, len(acts)))], validate=False)
+    g_train = encode_state(s_train)
+    g_play = encode_state(s_play)
+    assert abs(float(g_train.global_features[22]) - float(g_play.global_features[22])) < 1e-6
+
+
+def test_wdl_uses_categorical_outcome_not_discounted_value() -> None:
+    torch.manual_seed(0)
+    m1 = HiveGNN(GNNConfig(hidden_dim=16, num_layers=1, use_wdl_value_head=True))
+    m2 = copy.deepcopy(m1)
+    st = _make_state_at_ply(2)
+    g = encode_state(st)
+    acts = st.legal_actions()
+    a = encode_actions(g, acts)
+    pi = np.full(len(acts), 1.0 / len(acts), dtype=np.float32)
+
+    # Undiscounted win (z=1.0) vs discounted win (z=0.5), both with outcome_wdl=2
+    s_undisc = [TrainingSample(g, a, pi, 1.0, outcome_wdl=2)]
+    s_disc = [TrainingSample(g, a, pi, 0.5, outcome_wdl=2)]
+    st1 = train_step(m1, torch.optim.SGD(m1.parameters(), lr=0.01), s_undisc, "cpu")
+    st2 = train_step(m2, torch.optim.SGD(m2.parameters(), lr=0.01), s_disc, "cpu")
+    assert abs(st1["value_loss"] - st2["value_loss"]) < 1e-6
+
+
+def test_legacy_22_global_checkpoint_loads_in_trainer_and_endgame_eval(tmp_path: Path) -> None:
+    from alphahive.training.endgame_eval import load_model_from_checkpoint
+
+    torch.manual_seed(3)
+    legacy = HiveGNN(GNNConfig(hidden_dim=16, num_layers=1, global_feat_dim=22))
+    ckpt = tmp_path / "legacy22.pt"
+    # Simulate an old checkpoint whose gnn_config dict lacked global_feat_dim and use_wdl_value_head
+    torch.save(
+        {
+            "gnn_config": {
+                "hidden_dim": 16,
+                "num_layers": 1,
+                "dropout": 0.0,
+                "use_global_attention": False,
+                "num_heads": 4,
+                "node_feat_dim": 22,
+            },
+            "model_state_dict": legacy.state_dict(),
+            "iteration": 10,
+        },
+        ckpt,
+    )
+    m_tr, _ = load_checkpoint(ckpt, device="cpu")
+    m_eg, _ = load_model_from_checkpoint(ckpt)
+    assert m_tr.config.global_feat_dim == 22
+    assert m_eg.config.global_feat_dim == 22
+    st = _make_state_at_ply(2)
+    ev1 = NeuralEvaluator(m_tr, device="cpu")
+    ev2 = NeuralEvaluator(m_eg, device="cpu")
+    _, v1 = ev1.evaluate(st, st.legal_actions())
+    _, v2 = ev2.evaluate(st, st.legal_actions())
+    assert abs(v1 - v2) < 1e-6
+
+
+def test_seed_cache_respects_changing_exclude_game_ids(tmp_path: Path) -> None:
+    import json
+    import random
+
+    from alphahive.training.seed_games import sample_seed_state
+
+    history = [
+        ["wG1", ""],
+        ["bP", "wG1-"],
+        ["wQ", "-wG1"],
+        ["bQ", "bP-"],
+        ["wA1", "/wQ"],
+        ["bA1", "bQ\\"],
+        ["wB1", "\\wQ"],
+        ["bB1", "bQ/"],
+        ["wM", "-wQ"],
+        ["bM", "bQ-"],
+    ]
+    rec = {
+        "game_id": "only-game-1",
+        "game_type": "MLP",
+        "tournament_queen_rule": True,
+        "bot_result": "loss",
+        "history": history,
+    }
+    jsonl = tmp_path / "seed.jsonl"
+    jsonl.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    cfg = GameConfig.from_expansions("mlp", tournament_rule_no_first_turn_queen=True)
+
+    # First call populates cache without exclusions
+    st1 = sample_seed_state(jsonl, cfg, random.Random(1), losses_only=True)
+    assert st1 is not None
+
+    # Second call with exclude_game_ids must NOT return stale cached game
+    st2 = sample_seed_state(
+        jsonl, cfg, random.Random(1), losses_only=True, exclude_game_ids={"only-game-1"}
+    )
+    assert st2 is None

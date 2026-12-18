@@ -106,9 +106,15 @@ def main() -> None:
         help="Probability of full search (KataGo playout cap randomization; 1.0 disables)",
     )
     parser.add_argument(
-        "--no-fast-value-targets",
+        "--fast-value-targets",
         action="store_true",
-        help="Do not record fast-search turns as value-only (policy_weight=0) training samples",
+        help="Opt-in: record fast-search turns as value-only (policy_weight=0) training samples",
+    )
+    parser.add_argument(
+        "--fast-value-prob",
+        type=float,
+        default=0.35,
+        help="Subsample probability for fast-search value turns when --fast-value-targets is set (default: 0.35)",
     )
     parser.add_argument(
         "--dirichlet-alpha-scale",
@@ -443,7 +449,8 @@ def main() -> None:
             num_simulations=args.sims,
             fast_simulations=args.fast_sims,
             full_search_prob=args.full_search_prob,
-            record_fast_search_value=not args.no_fast_value_targets,
+            record_fast_search_value=args.fast_value_targets,
+            fast_value_sample_prob=args.fast_value_prob,
             dirichlet_alpha_scale=(
                 args.dirichlet_alpha_scale if args.dirichlet_alpha_scale > 0.0 else None
             ),
