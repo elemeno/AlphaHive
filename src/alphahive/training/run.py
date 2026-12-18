@@ -31,13 +31,27 @@ def _format_iteration_line(m: IterationMetrics) -> str:
             bench_str += f" vsMCTS-H={br.vs_mcts_heuristic_score * 100:.0f}%"
         if br.vs_milestone_score is not None:
             bench_str += f" vsMilestone={br.vs_milestone_score * 100:.0f}%"
+        if br.ladder_results:
+            ladder_parts = [
+                f"{lr.label.split()[0]}={lr.score * 100:.0f}%({lr.elo_diff:+.0f})"
+                for lr in br.ladder_results
+            ]
+            bench_str += " ladder=[" + ", ".join(ladder_parts) + "]"
+    val_str = ""
+    if m.validation_result is not None and m.validation_result.num_positions > 0:
+        vr = m.validation_result
+        val_str = (
+            f" | val_ce={vr.policy_ce:.3f} top1={vr.top1_acc * 100:.1f}% "
+            f"val_mse={vr.value_mse:.3f}"
+        )
     return (
         f"Iter {m.iteration:03d} (total={m.total_games_played}g) | "
         f"{m.games_per_min:.1f}g/min, avg_ply={m.avg_plies:.1f}, "
         f"W/B/D={m.white_wins}/{m.black_wins}/{m.draws} | "
         f"buf={m.buffer_size} (+{m.samples_generated}) | "
         f"loss={m.avg_loss:.4f} (pol={m.avg_policy_loss:.4f}, val={m.avg_value_loss:.4f}) | "
-        f"lr={m.learning_rate:.1e} | {m.elapsed_seconds:.1f}s{arena_str}{bench_str}"
+        f"lr={m.learning_rate:.1e} | {m.elapsed_seconds:.1f}s "
+        f"(sp={m.selfplay_seconds:.1f}s tr={m.train_seconds:.1f}s){val_str}{arena_str}{bench_str}"
     )
 
 
@@ -92,6 +106,17 @@ def main() -> None:
         help="Probability of full search (KataGo playout cap randomization; 1.0 disables)",
     )
     parser.add_argument(
+        "--no-fast-value-targets",
+        action="store_true",
+        help="Do not record fast-search turns as value-only (policy_weight=0) training samples",
+    )
+    parser.add_argument(
+        "--dirichlet-alpha-scale",
+        type=float,
+        default=10.0,
+        help="Dynamic root Dirichlet alpha scale (clamp(scale / num_legal, 0.03, 1.0); 0 uses fixed 0.3)",
+    )
+    parser.add_argument(
         "--sharp-full-search-prob",
         type=float,
         default=None,
@@ -111,6 +136,18 @@ def main() -> None:
     )
     parser.add_argument("--max-plies", type=int, default=200)
     parser.add_argument("--train-steps", type=int, default=40)
+    parser.add_argument(
+        "--replay-ratio",
+        type=float,
+        default=None,
+        help="Optional target reads per new sample (derives train steps dynamically; overrides --train-steps)",
+    )
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.0,
+        help="Exponential moving average decay for self-play/eval weights (e.g. 0.99; 0.0 disables)",
+    )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--buffer-capacity", type=int, default=50_000, help="Replay buffer max samples (default: 50000)")
     parser.add_argument("--save-buffer-every", type=int, default=1, help="Save replay_buffer.pkl every N iters (always saved on stop)")
@@ -143,6 +180,11 @@ def main() -> None:
         help="Enable Hex Graph Transformer multi-head self-attention in every layer",
     )
     parser.add_argument("--num-heads", type=int, default=4, help="Attention heads when --global-attention is set")
+    parser.add_argument(
+        "--wdl-value-head",
+        action="store_true",
+        help="Use 3-way Win/Draw/Loss cross-entropy value head (returns P(win)-P(loss) to MCTS)",
+    )
     parser.add_argument("--arena-games", type=int, default=0, help="Arena games per iter (0=disabled)")
     parser.add_argument("--arena-sims", type=int, default=35, help="MCTS simulations per move in arena matches (default: 35)")
     parser.add_argument("--benchmark-every", type=int, default=5, help="Benchmark vs baselines every N iters (0=off)")
@@ -152,6 +194,18 @@ def main() -> None:
     parser.add_argument("--benchmark-mcts-sims", type=int, default=40, help="Sims for MCTS-Heuristic opponent")
     parser.add_argument("--milestone-checkpoint", type=str, default=None, help="Frozen milestone .pt to benchmark against")
     parser.add_argument("--milestone-games", type=int, default=6, help="Games vs milestone checkpoint per benchmark")
+    parser.add_argument(
+        "--ladder-checkpoints",
+        type=str,
+        default=None,
+        help="Comma-separated frozen .pt checkpoints for paired-opening Elo ladder benchmarking",
+    )
+    parser.add_argument(
+        "--ladder-games",
+        type=int,
+        default=16,
+        help="Paired-opening games per ladder checkpoint when benchmark runs (default: 16)",
+    )
     parser.add_argument(
         "--sparring-checkpoint",
         type=str,
@@ -288,7 +342,28 @@ def main() -> None:
         "--distill-warmup-steps",
         type=int,
         default=0,
-        help="Optional 50/50 self-play+distillation warmup steps at startup before self-play (default: 0)",
+        help="Optional 50/50 self-play+distillation warmup steps at fresh startup before self-play (default: 0)",
+    )
+    parser.add_argument(
+        "--warmup-on-resume",
+        action="store_true",
+        help="Allow --distill-warmup-steps to run even when --resume restored an existing checkpoint",
+    )
+    parser.add_argument(
+        "--val-games",
+        type=str,
+        default=None,
+        help="Comma-separated JSONL game logs for game-ID held-out validation (excluded from distillation)",
+    )
+    parser.add_argument("--val-min-rating", type=float, default=2200.0)
+    parser.add_argument("--val-fraction", type=float, default=0.10)
+    parser.add_argument("--val-max-samples", type=int, default=2000)
+    parser.add_argument("--val-every", type=int, default=1, help="Run held-out validation every N iters (default: 1)")
+    parser.add_argument(
+        "--exclude-game-ids",
+        type=str,
+        default=None,
+        help="Optional JSON/text manifest of game_ids to exclude from distillation",
     )
     parser.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     parser.add_argument(
@@ -304,6 +379,7 @@ def main() -> None:
             num_layers=args.layers,
             use_global_attention=args.global_attention,
             num_heads=args.num_heads,
+            use_wdl_value_head=args.wdl_value_head,
         )
     )
     trainer = AlphaZeroTrainer(
@@ -320,6 +396,8 @@ def main() -> None:
             gpu_games_per_worker=args.gpu_games_per_worker,
             gpu_fp16=not args.no_gpu_fp16,
             train_steps_per_iter=args.train_steps,
+            target_replay_ratio=args.replay_ratio,
+            ema_decay=args.ema_decay,
             batch_size=args.batch_size,
             buffer_capacity=args.buffer_capacity,
             save_buffer_every=args.save_buffer_every,
@@ -336,6 +414,10 @@ def main() -> None:
             benchmark_mcts_sims=args.benchmark_mcts_sims,
             milestone_checkpoint=args.milestone_checkpoint,
             milestone_games=args.milestone_games,
+            ladder_checkpoints=tuple(
+                p.strip() for p in (args.ladder_checkpoints or "").split(",") if p.strip()
+            ),
+            ladder_games=args.ladder_games,
             sparring_stop_threshold=(
                 args.sparring_stop_threshold if args.sparring_stop_threshold > 0.0 else None
             ),
@@ -346,6 +428,14 @@ def main() -> None:
             distill_ratio=args.distill_ratio,
             distill_policy_smoothing=args.distill_smoothing,
             distill_warmup_steps=args.distill_warmup_steps,
+            val_games_paths=tuple(
+                p.strip() for p in (args.val_games or "").split(",") if p.strip()
+            ),
+            val_min_rating=args.val_min_rating,
+            val_fraction=args.val_fraction,
+            val_max_samples=args.val_max_samples,
+            val_every=args.val_every,
+            exclude_game_ids_path=args.exclude_game_ids,
             target_vs_heuristic=args.target_vs_heuristic,
             checkpoint_dir=args.checkpoint_dir,
         ),
@@ -353,6 +443,10 @@ def main() -> None:
             num_simulations=args.sims,
             fast_simulations=args.fast_sims,
             full_search_prob=args.full_search_prob,
+            record_fast_search_value=not args.no_fast_value_targets,
+            dirichlet_alpha_scale=(
+                args.dirichlet_alpha_scale if args.dirichlet_alpha_scale > 0.0 else None
+            ),
             reuse_tree=True,
             eval_batch_size=args.mcts_batch_size,
             max_plies=args.max_plies,
@@ -416,19 +510,27 @@ def main() -> None:
             f"ratio={args.distill_ratio:.2f}, smoothing={args.distill_smoothing:.2f})",
             flush=True,
         )
-        if args.distill_warmup_steps > 0:
+        if args.distill_warmup_steps > 0 and (not resumed or args.warmup_on_resume):
+            update_best = (not resumed) and (args.arena_games <= 0)
             print(
-                f"Running {args.distill_warmup_steps} 50/50 self-play+distillation warmup steps "
-                f"on {trainer.train_device}...",
+                f"Running {args.distill_warmup_steps} distillation warmup steps "
+                f"on {trainer.train_device} (update_best={update_best})...",
                 flush=True,
             )
             wstats = trainer.warmup_from_distill(
                 steps=args.distill_warmup_steps,
                 batch_size=args.batch_size,
+                update_best=update_best,
             )
             print(
                 f"Distillation warmup complete | avg_loss={wstats['avg_loss']:.4f} "
-                f"(pol={wstats['avg_policy_loss']:.4f}, val={wstats['avg_value_loss']:.4f})",
+                f"(pol={wstats['avg_policy_loss']:.4f}, val={wstats['avg_value_loss']:.4f}) | "
+                f"sources: replay={int(wstats['replay_samples'])}, distill={int(wstats['distill_samples'])}",
+                flush=True,
+            )
+        elif args.distill_warmup_steps > 0 and resumed:
+            print(
+                "Skipping --distill-warmup-steps on resumed run (pass --warmup-on-resume to force).",
                 flush=True,
             )
 

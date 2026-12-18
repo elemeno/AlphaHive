@@ -1,0 +1,131 @@
+"""Tests for Phase 2 training-signal improvements and legacy compatibility."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from alphahive.core.state import GameState
+from alphahive.core.types import Action, PieceType
+from alphahive.nn.features import encode_actions, encode_state
+from alphahive.nn.model import GNNConfig, HiveGNN
+from alphahive.training.buffer import TrainingSample
+from alphahive.training.selfplay import SelfPlayConfig, run_self_play_game
+from alphahive.training.trainer import AlphaZeroTrainer, TrainConfig, train_step
+
+
+def _make_sample(value_target: float, policy_weight: float = 1.0) -> TrainingSample:
+    state = GameState()
+    state.apply_action(Action.place(PieceType.QUEEN, (0, 0)))
+    g = encode_state(state)
+    acts = state.legal_actions()
+    a = encode_actions(g, acts)
+    pi = np.full(len(acts), 1.0 / len(acts), dtype=np.float32)
+    return TrainingSample(g, a, pi, value_target, policy_weight=policy_weight)
+
+
+def test_training_sample_legacy_unpickle_defaults_policy_weight() -> None:
+    s = _make_sample(1.0, policy_weight=0.0)
+    legacy_state = (
+        None,
+        {
+            "encoded_graph": s.encoded_graph,
+            "encoded_actions": s.encoded_actions,
+            "policy_target": s.policy_target,
+            "value_target": s.value_target,
+        },
+    )
+    restored = TrainingSample.__new__(TrainingSample)
+    restored.__setstate__(legacy_state)
+    assert restored.policy_weight == 1.0
+    assert restored.value_target == 1.0
+
+
+def test_train_step_respects_policy_weight() -> None:
+    torch.manual_seed(0)
+    model = HiveGNN(GNNConfig(hidden_dim=16, num_layers=2))
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    # Value-only batch (all policy_weight=0.0) -> policy_loss == 0.0, value_loss > 0
+    val_only = [_make_sample(1.0, policy_weight=0.0), _make_sample(-1.0, policy_weight=0.0)]
+    stats = train_step(model, opt, val_only, "cpu")
+    assert stats["policy_loss"] == 0.0
+    assert stats["value_loss"] > 0.0
+    assert abs(stats["loss"] - stats["value_loss"]) < 1e-6
+
+
+def test_sparring_sets_zero_policy_weight_on_opponent_turns() -> None:
+    class _UniformEval:
+        def evaluate(self, state: GameState, legal_actions: list[Action]):
+            p = 1.0 / len(legal_actions)
+            return {a: p for a in legal_actions}, 0.0
+
+    cfg = SelfPlayConfig(
+        num_simulations=4,
+        fast_simulations=2,
+        full_search_prob=1.0,
+        max_plies=8,
+        sparring_prob=1.0,
+        record_sparring_opponent_policy=False,
+    )
+    samples, _, plies = run_self_play_game(
+        model=None,
+        config=cfg,
+        seed=42,
+        evaluator_override=_UniformEval(),
+        sparring_evaluator_override=_UniformEval(),
+    )
+    assert len(samples) == plies == 8
+    learner_turns = sum(1 for s in samples if s.policy_weight == 1.0)
+    opponent_turns = sum(1 for s in samples if s.policy_weight == 0.0)
+    assert learner_turns == 4
+    assert opponent_turns == 4
+
+
+def test_ema_weights_and_adaptive_replay_ratio_and_resume(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    gnn_cfg = GNNConfig(hidden_dim=16, num_layers=2)
+    sp_cfg = SelfPlayConfig(
+        num_simulations=4,
+        fast_simulations=2,
+        full_search_prob=0.5,
+        max_plies=8,
+    )
+    t_cfg = TrainConfig(
+        num_iterations=1,
+        games_per_iter=2,
+        num_workers=1,
+        batch_size=4,
+        target_replay_ratio=4.0,
+        min_train_steps=2,
+        max_train_steps=20,
+        ema_decay=0.9,
+        arena_games=0,
+        train_device="cpu",
+        checkpoint_dir=str(tmp_path),
+    )
+
+    t1 = AlphaZeroTrainer(HiveGNN(gnn_cfg), t_cfg, sp_cfg)
+    assert t1.ema_model is not None
+    hist = t1.run()
+    assert len(hist) == 1
+    m = hist[0]
+    expected_steps = max(2, min(20, int(round(m.samples_generated * 4.0 / 4))))
+    assert m.train_steps == expected_steps
+
+    # best_model should equal ema_model and differ from raw model weights
+    any_diff = False
+    for k, ema_v in t1.ema_model.state_dict().items():
+        assert torch.equal(ema_v, t1.best_model.state_dict()[k])
+        if not torch.allclose(ema_v, t1.model.state_dict()[k].cpu()):
+            any_diff = True
+    assert any_diff
+
+    # Resume restores ema_model weights cleanly
+    t2 = AlphaZeroTrainer(HiveGNN(gnn_cfg), t_cfg, sp_cfg)
+    assert t2.resume_from_dir(tmp_path) is True
+    assert t2.ema_model is not None
+    for k, ema_v in t1.ema_model.state_dict().items():
+        assert torch.equal(ema_v, t2.ema_model.state_dict()[k])

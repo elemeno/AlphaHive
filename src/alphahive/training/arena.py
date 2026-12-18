@@ -23,6 +23,8 @@ class ArenaConfig:
     expansions: str = ""
     tournament_rule_no_first_turn_queen: bool = False
     num_workers: int = 1
+    paired_openings: bool = True
+    opening_plies: int = 4
 
 
 @dataclass(slots=True)
@@ -62,12 +64,26 @@ def evaluate_models(
 
     if pool is not None:
         stats = pool.run_match_parallel(
-            spec_chal, spec_champ, cfg.num_games, game_cfg, swap_colors=True, base_seed=seed
+            spec_chal,
+            spec_champ,
+            cfg.num_games,
+            game_cfg,
+            swap_colors=True,
+            base_seed=seed,
+            paired_openings=cfg.paired_openings,
+            opening_plies=cfg.opening_plies,
         )
     else:
         with SelfPlayPool(num_workers=cfg.num_workers) as temp_pool:
             stats = temp_pool.run_match_parallel(
-                spec_chal, spec_champ, cfg.num_games, game_cfg, swap_colors=True, base_seed=seed
+                spec_chal,
+                spec_champ,
+                cfg.num_games,
+                game_cfg,
+                swap_colors=True,
+                base_seed=seed,
+                paired_openings=cfg.paired_openings,
+                opening_plies=cfg.opening_plies,
             )
 
     score_rate = (

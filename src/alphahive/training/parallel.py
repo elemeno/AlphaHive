@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import multiprocessing
+import random
 import time
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any
 
 import torch
 
-from alphahive.core.types import GameConfig, GameResult
+from alphahive.core.state import GameState
+from alphahive.core.types import Action, GameConfig, GameResult
 from alphahive.engine.agents import Agent, HeuristicAgent, RandomAgent
 from alphahive.engine.playout import MatchStats, play_game
 from alphahive.mcts.evaluator import HeuristicEvaluator
@@ -92,43 +95,102 @@ def _build_agent(spec: AgentSpec, seed: int) -> Agent:
     raise ValueError(f"Unknown AgentSpec kind: {spec.kind}")
 
 
+def _generate_opening_prefix(
+    game_cfg: GameConfig,
+    num_plies: int,
+    seed: int,
+) -> tuple[Action, ...]:
+    """Deterministically sample a short legal opening prefix for paired matches."""
+    if num_plies <= 0:
+        return ()
+    rng = random.Random(seed)
+    state = GameState(game_cfg)
+    prefix: list[Action] = []
+    for _ in range(num_plies):
+        if state.is_terminal:
+            break
+        actions = state.legal_actions()
+        if not actions:
+            break
+        act = rng.choice(actions)
+        state.apply_action(act, validate=False)
+        prefix.append(act)
+    return tuple(prefix)
+
+
+def _reseed_agent(agent: Agent, seed: int) -> None:
+    reseed_fn = getattr(agent, "reseed", None)
+    if callable(reseed_fn):
+        reseed_fn(seed)
+
+
 def _match_worker(
-    args: tuple[AgentSpec, AgentSpec, GameConfig, list[tuple[int, bool]]],
-) -> tuple[int, int, int, int]:
-    """Play a chunk of match games in one worker process."""
+    args: tuple[
+        AgentSpec,
+        AgentSpec,
+        GameConfig,
+        list[tuple[int, int, bool, tuple[Action, ...]]],
+    ],
+) -> list[tuple[int, float, int]]:
+    """Play a chunk of match games in one worker process.
+
+    Reseeds both agents per game so results are identical across worker counts
+    and returns ``(game_idx, score_for_a, plies)`` for each game.
+    """
     spec_a, spec_b, game_cfg, game_jobs = args
     torch.set_num_threads(1)
 
-    a_wins = 0
-    b_wins = 0
-    draws = 0
-    total_plies = 0
-
     # Construct agents once per worker chunk (avoids reloading neural weights per game)
-    base_seed = game_jobs[0][0]
-    agent_a = _build_agent(spec_a, seed=base_seed)
-    agent_b = _build_agent(spec_b, seed=base_seed + 50_000)
+    first_seed = game_jobs[0][1]
+    agent_a = _build_agent(spec_a, seed=first_seed)
+    agent_b = _build_agent(spec_b, seed=first_seed + 50_000)
 
-    for _seed, a_is_white in game_jobs:
+    outcomes: list[tuple[int, float, int]] = []
+    max_plies = game_cfg.max_plies or 200
+
+    for game_idx, game_seed, a_is_white, opening_actions in game_jobs:
+        _reseed_agent(agent_a, game_seed)
+        _reseed_agent(agent_b, game_seed + 50_000)
+
+        init_state: GameState | None = None
+        if opening_actions:
+            init_state = GameState(game_cfg)
+            for act in opening_actions:
+                if init_state.is_terminal:
+                    break
+                init_state.apply_action(act, validate=False)
+
         if a_is_white:
-            rec = play_game(agent_a, agent_b, config=game_cfg, max_plies=game_cfg.max_plies or 200)
+            rec = play_game(
+                agent_a,
+                agent_b,
+                config=game_cfg,
+                max_plies=max_plies,
+                initial_state=init_state,
+            )
             if rec.result is GameResult.WHITE_WINS:
-                a_wins += 1
+                score_a = 1.0
             elif rec.result is GameResult.BLACK_WINS:
-                b_wins += 1
+                score_a = 0.0
             else:
-                draws += 1
+                score_a = 0.5
         else:
-            rec = play_game(agent_b, agent_a, config=game_cfg, max_plies=game_cfg.max_plies or 200)
+            rec = play_game(
+                agent_b,
+                agent_a,
+                config=game_cfg,
+                max_plies=max_plies,
+                initial_state=init_state,
+            )
             if rec.result is GameResult.BLACK_WINS:
-                a_wins += 1
+                score_a = 1.0
             elif rec.result is GameResult.WHITE_WINS:
-                b_wins += 1
+                score_a = 0.0
             else:
-                draws += 1
-        total_plies += rec.plies
+                score_a = 0.5
+        outcomes.append((game_idx, score_a, rec.plies))
 
-    return a_wins, b_wins, draws, total_plies
+    return outcomes
 
 
 def _self_play_worker(
@@ -222,39 +284,76 @@ class SelfPlayPool:
         *,
         swap_colors: bool = True,
         base_seed: int = 42,
+        paired_openings: bool = False,
+        opening_plies: int = 4,
+        opening_prefixes: Sequence[Sequence[Action]] | None = None,
     ) -> MatchStats:
-        """Run ``num_games`` head-to-head across this persistent worker pool."""
+        """Run ``num_games`` head-to-head across this persistent worker pool.
+
+        Each game is seeded deterministically by its game index, so results are
+        identical across worker counts. When ``paired_openings=True`` (with
+        ``swap_colors=True``), consecutive pairs ``(2k, 2k+1)`` start from the
+        same opening position with colours swapped and populate ``stats.pair_scores``.
+        """
         stats = MatchStats()
         if num_games <= 0:
             return stats
 
         t0 = time.perf_counter()
-        jobs = [
-            (base_seed + i * 100, (i % 2 == 0) if swap_colors else True)
-            for i in range(num_games)
-        ]
+        jobs: list[tuple[int, int, bool, tuple[Action, ...]]] = []
+        if paired_openings and swap_colors:
+            num_pairs = (num_games + 1) // 2
+            prefixes: list[tuple[Action, ...]] = []
+            for k in range(num_pairs):
+                if opening_prefixes:
+                    prefixes.append(tuple(opening_prefixes[k % len(opening_prefixes)]))
+                else:
+                    prefixes.append(
+                        _generate_opening_prefix(game_cfg, opening_plies, seed=base_seed + k * 997)
+                    )
+            for i in range(num_games):
+                pair_idx = i // 2
+                jobs.append((i, base_seed + i * 100, i % 2 == 0, prefixes[pair_idx]))
+        else:
+            for i in range(num_games):
+                prefix = (
+                    tuple(opening_prefixes[i % len(opening_prefixes)])
+                    if opening_prefixes
+                    else ()
+                )
+                jobs.append((i, base_seed + i * 100, (i % 2 == 0) if swap_colors else True, prefix))
+
         effective_workers = max(1, min(self.num_workers, num_games))
 
+        all_outcomes: list[tuple[int, float, int]] = []
         if effective_workers == 1 or self._pool is None:
-            a_w, b_w, d, plies = _match_worker((spec_a, spec_b, game_cfg, jobs))
-            stats.agent_a_wins = a_w
-            stats.agent_b_wins = b_w
-            stats.draws = d
-            stats.total_games = num_games
-            stats.total_plies = plies
-            stats.elapsed_seconds = time.perf_counter() - t0
-            return stats
+            all_outcomes = _match_worker((spec_a, spec_b, game_cfg, jobs))
+        else:
+            chunks: list[list[tuple[int, int, bool, tuple[Action, ...]]]] = [
+                [] for _ in range(effective_workers)
+            ]
+            for idx, job in enumerate(jobs):
+                chunks[idx % effective_workers].append(job)
 
-        chunks: list[list[tuple[int, bool]]] = [[] for _ in range(effective_workers)]
-        for idx, job in enumerate(jobs):
-            chunks[idx % effective_workers].append(job)
+            tasks = [(spec_a, spec_b, game_cfg, chunk) for chunk in chunks if chunk]
+            for chunk_outcomes in self._pool.map(_match_worker, tasks):
+                all_outcomes.extend(chunk_outcomes)
 
-        tasks = [(spec_a, spec_b, game_cfg, chunk) for chunk in chunks if chunk]
-        for a_w, b_w, d, plies in self._pool.map(_match_worker, tasks):
-            stats.agent_a_wins += a_w
-            stats.agent_b_wins += b_w
-            stats.draws += d
+        all_outcomes.sort(key=lambda item: item[0])
+        scores_by_idx: list[float] = []
+        for _idx, score_a, plies in all_outcomes:
+            if score_a > 0.75:
+                stats.agent_a_wins += 1
+            elif score_a < 0.25:
+                stats.agent_b_wins += 1
+            else:
+                stats.draws += 1
             stats.total_plies += plies
+            scores_by_idx.append(score_a)
+
+        if paired_openings and swap_colors:
+            for k in range(0, len(scores_by_idx) - 1, 2):
+                stats.pair_scores.append(0.5 * (scores_by_idx[k] + scores_by_idx[k + 1]))
 
         stats.total_games = num_games
         stats.elapsed_seconds = time.perf_counter() - t0

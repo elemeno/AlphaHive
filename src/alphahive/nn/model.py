@@ -35,6 +35,8 @@ class GNNConfig:
     use_global_attention: bool = False
     num_heads: int = 4
     node_feat_dim: int = NODE_FEAT_DIM
+    global_feat_dim: int = GLOBAL_FEAT_DIM
+    use_wdl_value_head: bool = False
 
 
 class PerGraphMultiHeadAttention(nn.Module):
@@ -230,7 +232,7 @@ class HiveGNN(nn.Module):
             nn.SiLU(),
         )
         self.global_encoder = nn.Sequential(
-            nn.Linear(GLOBAL_FEAT_DIM, d),
+            nn.Linear(self.config.global_feat_dim, d),
             nn.LayerNorm(d),
             nn.SiLU(),
         )
@@ -247,11 +249,12 @@ class HiveGNN(nn.Module):
             ]
         )
 
-        # Value Head -> scalar in [-1, 1]
+        # Value Head -> scalar in [-1, 1] or 3-way [Loss, Draw, Win] logits
+        value_out_dim = 3 if self.config.use_wdl_value_head else 1
         self.value_head = nn.Sequential(
             nn.Linear(d * 2, d),
             nn.SiLU(),
-            nn.Linear(d, 1),
+            nn.Linear(d, value_out_dim),
         )
 
         # Graph-Native Policy Heads
@@ -271,14 +274,10 @@ class HiveGNN(nn.Module):
             nn.Linear(d // 2, 1),
         )
 
-    def forward(self, batch: GraphBatch) -> tuple[list[torch.Tensor], torch.Tensor]:
-        """Forward pass on a ``GraphBatch``.
-
-        Returns:
-        - ``policy_logits``: list of length ``batch_size``, where element ``i`` is a
-          1D tensor of shape ``(num_legal_actions_i,)``.
-        - ``values``: tensor of shape ``(batch_size,)`` in ``[-1.0, 1.0]``.
-        """
+    def _forward_flat(
+        self, batch: GraphBatch
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Core forward pass returning ``(flat_policy_logits, scalar_values, wdl_logits)``."""
         x = batch.node_features
         expected_dim = self.config.node_feat_dim
         if x.shape[-1] > expected_dim:
@@ -286,7 +285,14 @@ class HiveGNN(nn.Module):
         elif x.shape[-1] < expected_dim:
             x = F.pad(x, (0, expected_dim - x.shape[-1]))
         h = self.node_encoder(x)
-        g = self.global_encoder(batch.global_features)
+
+        gf = batch.global_features
+        expected_g_dim = self.config.global_feat_dim
+        if gf.shape[-1] > expected_g_dim:
+            gf = gf[:, :expected_g_dim]
+        elif gf.shape[-1] < expected_g_dim:
+            gf = F.pad(gf, (0, expected_g_dim - gf.shape[-1]))
+        g = self.global_encoder(gf)
 
         num_nodes = h.shape[0]
         device = h.device
@@ -339,8 +345,15 @@ class HiveGNN(nn.Module):
             g_pool.index_add_(0, batch.node_batch, h)
             g_pool = g_pool * inv_counts
 
-        # Value output in [-1, 1]
-        values = torch.tanh(self.value_head(torch.cat([g, g_pool], dim=-1))).squeeze(-1)
+        # Value output in [-1, 1] (scalar head or P(win) - P(loss) from WDL logits)
+        raw_val = self.value_head(torch.cat([g, g_pool], dim=-1))
+        wdl_logits: torch.Tensor | None = None
+        if self.config.use_wdl_value_head:
+            wdl_logits = raw_val
+            wdl_probs = F.softmax(raw_val.float(), dim=-1).to(dtype)
+            values = wdl_probs[:, 2] - wdl_probs[:, 0]
+        else:
+            values = torch.tanh(raw_val).squeeze(-1)
 
         # Policy logits over all batched legal actions
         total_actions = batch.action_kind.shape[0]
@@ -369,5 +382,22 @@ class HiveGNN(nn.Module):
             g_idx = batch.action_batch[pass_mask]
             flat_logits[pass_mask] = self.pass_head(g[g_idx]).squeeze(-1)
 
+        return flat_logits, values, wdl_logits
+
+    def forward_training(
+        self, batch: GraphBatch
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Training forward pass returning ``(flat_policy_logits, scalar_values, wdl_logits)``."""
+        return self._forward_flat(batch)
+
+    def forward(self, batch: GraphBatch) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Forward pass on a ``GraphBatch``.
+
+        Returns:
+        - ``policy_logits``: list of length ``batch_size``, where element ``i`` is a
+          1D tensor of shape ``(num_legal_actions_i,)``.
+        - ``values``: tensor of shape ``(batch_size,)`` in ``[-1.0, 1.0]``.
+        """
+        flat_logits, values, _ = self._forward_flat(batch)
         policy_logits = list(torch.split(flat_logits, batch.action_counts))
         return policy_logits, values

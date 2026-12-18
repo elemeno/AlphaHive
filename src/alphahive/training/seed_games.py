@@ -207,6 +207,7 @@ def load_seed_candidates(
     losses_only: bool = True,
     min_rating: float = 0.0,
     exclude_stages: Sequence[str] = (),
+    exclude_game_ids: set[str] | frozenset[str] | None = None,
     endgame_only: bool = False,
 ) -> list[SeedCandidate]:
     """Load qualifying seed game prefixes from a JSONL game log."""
@@ -215,6 +216,8 @@ def load_seed_candidates(
         return []
 
     excluded = {s.strip().lower() for s in exclude_stages if s and s.strip()}
+    excluded_ids = set(exclude_game_ids) if exclude_game_ids else set()
+    seen_ids: set[str] = set()
     allowed_conclusions = ("Board", "QueenSurrounded", "Resignation", "Resigned", None)
 
     candidates: list[SeedCandidate] = []
@@ -226,6 +229,12 @@ def load_seed_candidates(
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
+
+        gid = str(rec.get("game_id", "") or "").strip()
+        if gid and (gid in excluded_ids or gid in seen_ids):
+            continue
+        if gid:
+            seen_ids.add(gid)
 
         if not _game_matches_expansions(str(rec.get("game_type", "Base")), config):
             continue

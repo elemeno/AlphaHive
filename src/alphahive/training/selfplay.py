@@ -26,11 +26,13 @@ class SelfPlayConfig:
     num_simulations: int = 80
     fast_simulations: int = 16
     full_search_prob: float = 1.0  # Set < 1.0 (e.g. 0.25) for KataGo playout cap randomization
+    record_fast_search_value: bool = True  # Keep fast-search turns for value loss with policy_weight=0.0
     reuse_tree: bool = True
     eval_batch_size: int = 1  # Set > 1 (e.g. 8) for Virtual-Loss batched MCTS
     c_puct: float = 1.5
     fpu_reduction: float = 0.1
     dirichlet_alpha: float = 0.3
+    dirichlet_alpha_scale: float | None = 10.0
     dirichlet_epsilon: float = 0.25
     temp_threshold_plies: int = 16
     opening_temperature: float = 1.0
@@ -57,6 +59,7 @@ class SelfPlayConfig:
     value_discount: float = 1.0
     sparring_checkpoint: str | None = None
     sparring_prob: float = 0.0
+    record_sparring_opponent_policy: bool = False
 
 
 _SPARRING_EVAL_CACHE: dict[tuple[str, str], NeuralEvaluator] = {}
@@ -187,6 +190,7 @@ def run_self_play_game(
         c_puct=cfg.c_puct,
         fpu_reduction=cfg.fpu_reduction,
         dirichlet_alpha=cfg.dirichlet_alpha,
+        dirichlet_alpha_scale=cfg.dirichlet_alpha_scale,
         dirichlet_epsilon=cfg.dirichlet_epsilon,
         temperature=cfg.opening_temperature,
         eval_batch_size=cfg.eval_batch_size,
@@ -210,7 +214,7 @@ def run_self_play_game(
         )
         sparring_color = Color.WHITE if rng.random() < 0.5 else Color.BLACK
 
-    pending: list[tuple[EncodedGraph, EncodedActions, np.ndarray, Color, int]] = []
+    pending: list[tuple[EncodedGraph, EncodedActions, np.ndarray, Color, int, float]] = []
     current_root: MCTSNode | None = None
     sparring_root: MCTSNode | None = None
 
@@ -240,22 +244,31 @@ def run_self_play_game(
         active_root = sparring_root if use_sparring_turn else current_root
         assert active_mcts is not None
 
+        # Skip subtree reuse on full-search turns so root Dirichlet noise and
+        # recorded policy targets are not diluted by prior un-noised fast visits.
+        reuse_root = active_root if (cfg.reuse_tree and not is_full_search) else None
         chosen_action, pi_map, searched_root = active_mcts.search(
             state,
-            root=active_root if cfg.reuse_tree else None,
+            root=reuse_root,
             num_simulations=sims,
             temperature=temp,
             add_dirichlet_noise=is_full_search,
         )
 
-        if is_full_search:
+        if is_full_search or cfg.record_fast_search_value:
             enc_graph = encode_state(state)
             enc_actions = encode_actions(enc_graph, legal_actions)
             pi_vec = np.array([pi_map.get(a, 0.0) for a in legal_actions], dtype=np.float32)
             pi_sum = float(pi_vec.sum())
             if pi_sum > 0:
                 pi_vec /= pi_sum
-            pending.append((enc_graph, enc_actions, pi_vec, state.current_player, state.ply))
+            is_policy_turn = is_full_search and (
+                not use_sparring_turn or cfg.record_sparring_opponent_policy
+            )
+            policy_weight = 1.0 if is_policy_turn else 0.0
+            pending.append(
+                (enc_graph, enc_actions, pi_vec, state.current_player, state.ply, policy_weight)
+            )
 
         if cfg.reuse_tree:
             # Advance each tree independently (in pure self-play only current_root is used).
@@ -303,7 +316,8 @@ def run_self_play_game(
                 _outcome_for_player(result, player)
                 * (discount ** max(0, final_ply - sample_ply) if discount < 1.0 else 1.0)
             ),
+            policy_weight=pw,
         )
-        for g, a, pi, player, sample_ply in pending
+        for g, a, pi, player, sample_ply, pw in pending
     ]
     return samples, result, state.ply

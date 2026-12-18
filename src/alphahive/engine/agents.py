@@ -82,6 +82,9 @@ class RandomAgent:
     def __init__(self, seed: int | None = None) -> None:
         self._rng = random.Random(seed)
 
+    def reseed(self, seed: int) -> None:
+        self._rng = random.Random(seed)
+
     def select_action(self, state: GameState) -> Action:
         actions = state.legal_actions()
         if not actions:
@@ -95,6 +98,9 @@ class HeuristicAgent:
     def __init__(self, seed: int | None = None, epsilon: float = 0.0) -> None:
         self._rng = random.Random(seed)
         self._epsilon = epsilon
+
+    def reseed(self, seed: int) -> None:
+        self._rng = random.Random(seed)
 
     def select_action(self, state: GameState) -> Action:
         actions = state.legal_actions()

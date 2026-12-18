@@ -214,3 +214,51 @@ class TestResumableHarness:
 
         latest_payload = torch.load(tmp_path / "latest_state.pt", map_location="cpu", weights_only=True)
         assert "optimizer_state_dict" in latest_payload
+
+    def test_resumed_run_matches_uninterrupted_run(self, tmp_path: Path) -> None:
+        sp_cfg = SelfPlayConfig(num_simulations=4, fast_simulations=2, full_search_prob=1.0, max_plies=6)
+        gnn_cfg = GNNConfig(hidden_dim=16, num_layers=2)
+
+        def _make_cfg(iters: int, ckpt_dir: Path) -> TrainConfig:
+            return TrainConfig(
+                num_iterations=iters,
+                games_per_iter=2,
+                num_workers=1,
+                train_steps_per_iter=2,
+                batch_size=4,
+                lr=1e-3,
+                min_lr=1e-4,
+                lr_decay_iters=10,
+                seed=77,
+                train_device="cpu",
+                checkpoint_dir=str(ckpt_dir),
+            )
+
+        # Uninterrupted 2-iteration run
+        torch.manual_seed(1234)
+        m_full = HiveGNN(gnn_cfg)
+        t_full = AlphaZeroTrainer(m_full, _make_cfg(2, tmp_path / "full"), sp_cfg)
+        t_full._sparring_disabled = True
+        t_full._sparring_threshold_hits = 2
+        h_full = t_full.run()
+
+        # Split 1 + 1 resumed run from identical initial weights & torch seed
+        torch.manual_seed(1234)
+        m_split = HiveGNN(gnn_cfg)
+        t_part1 = AlphaZeroTrainer(m_split, _make_cfg(1, tmp_path / "split"), sp_cfg)
+        t_part1._sparring_disabled = True
+        t_part1._sparring_threshold_hits = 2
+        t_part1.run()
+
+        t_part2 = AlphaZeroTrainer(HiveGNN(gnn_cfg), _make_cfg(1, tmp_path / "split"), sp_cfg)
+        assert t_part2.resume_from_dir(tmp_path / "split") is True
+        assert t_part2._sparring_disabled is True
+        assert t_part2._sparring_threshold_hits == 2
+        assert t_part2.best_model_iteration == 1
+        assert t_part2._buffer_saved_iteration == 1
+        h_part2 = t_part2.run()
+
+        assert abs(h_part2[0].avg_loss - h_full[1].avg_loss) < 1e-6
+        assert abs(h_part2[0].learning_rate - h_full[1].learning_rate) < 1e-9
+        for k, v in t_full.best_model.state_dict().items():
+            assert torch.allclose(v, t_part2.best_model.state_dict()[k], atol=1e-6)

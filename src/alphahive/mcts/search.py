@@ -20,6 +20,7 @@ class MCTSConfig:
     c_puct: float = 1.5
     fpu_reduction: float = 0.1
     dirichlet_alpha: float = 0.3
+    dirichlet_alpha_scale: float | None = 10.0  # If > 0, use clamp(scale / num_legal, 0.03, 1.0)
     dirichlet_epsilon: float = 0.0
     temperature: float = 0.0
     eval_batch_size: int = 1
@@ -132,6 +133,9 @@ class MCTS:
         self.config: MCTSConfig = config or MCTSConfig()
         self._rng = np.random.default_rng(seed)
 
+    def reseed(self, seed: int) -> None:
+        self._rng = np.random.default_rng(seed)
+
     @staticmethod
     def _propagate_proven(node: MCTSNode) -> None:
         """Propagate exact MCTS-Solver proven win (+1) / loss (-1) bounds up the tree."""
@@ -190,7 +194,12 @@ class MCTS:
         if eps <= 0.0 or not root.children:
             return
         actions = list(root.children.keys())
-        noise = self._rng.dirichlet([self.config.dirichlet_alpha] * len(actions))
+        scale = self.config.dirichlet_alpha_scale
+        if scale is not None and scale > 0.0:
+            alpha = min(1.0, max(0.03, float(scale) / len(actions)))
+        else:
+            alpha = self.config.dirichlet_alpha
+        noise = self._rng.dirichlet([alpha] * len(actions))
         for action, eta in zip(actions, noise):
             child = root.children[action]
             child.prior = (1.0 - eps) * child.raw_prior + eps * float(eta)
@@ -330,32 +339,41 @@ class MCTS:
 
                 sims_done += k
 
-        # Build visit-count policy distribution pi
+        # Build solver-aware visit-count policy distribution pi
         actions = list(root.children.keys())
         visits = np.array([root.children[a].visit_count for a in actions], dtype=np.float64)
-        total_visits = visits.sum()
-        if total_visits > 0:
-            probs = visits / total_visits
+
+        proven_wins = [i for i, a in enumerate(actions) if root.children[a].proven_value == 1]
+        if proven_wins:
+            eligible = proven_wins
         else:
-            probs = np.full(len(actions), 1.0 / len(actions), dtype=np.float64)
+            non_losing = [i for i, a in enumerate(actions) if root.children[a].proven_value != -1]
+            eligible = non_losing if non_losing else list(range(len(actions)))
+
+        masked_visits = np.zeros(len(actions), dtype=np.float64)
+        masked_visits[eligible] = visits[eligible]
+        eligible_visit_sum = float(masked_visits.sum())
+        if eligible_visit_sum > 0.0:
+            probs = masked_visits / eligible_visit_sum
+        else:
+            probs = np.zeros(len(actions), dtype=np.float64)
+            probs[eligible] = 1.0 / len(eligible)
 
         policy_pi = {a: float(p) for a, p in zip(actions, probs)}
 
-        # Select action according to temperature (respecting MCTS-Solver proven bounds when greedy)
+        # Select action according to temperature over the same solver-eligible set
         if temp <= 1e-6:
-            proven_wins = [i for i, a in enumerate(actions) if root.children[a].proven_value == 1]
             if proven_wins:
                 chosen_idx = int(self._rng.choice(proven_wins))
             else:
-                non_losing = [i for i, a in enumerate(actions) if root.children[a].proven_value != -1]
-                pool = non_losing if non_losing else list(range(len(actions)))
-                max_v = max(visits[i] for i in pool)
-                best_indices = [i for i in pool if visits[i] == max_v]
+                max_v = max(visits[i] for i in eligible)
+                best_indices = [i for i in eligible if visits[i] == max_v]
                 chosen_idx = int(self._rng.choice(best_indices))
         else:
-            scaled = np.power(visits, 1.0 / temp)
-            scaled_sum = scaled.sum()
-            if scaled_sum > 0:
+            scaled = np.zeros(len(actions), dtype=np.float64)
+            scaled[eligible] = np.power(visits[eligible], 1.0 / temp)
+            scaled_sum = float(scaled.sum())
+            if scaled_sum > 0.0:
                 sample_probs = scaled / scaled_sum
             else:
                 sample_probs = probs
@@ -379,6 +397,9 @@ class MCTSAgent:
         self.mcts = MCTS(evaluator=evaluator, config=config, seed=seed)
         self.opening_temperature = max(0.0, float(opening_temperature))
         self.opening_temp_plies = max(0, int(opening_temp_plies))
+
+    def reseed(self, seed: int) -> None:
+        self.mcts.reseed(seed)
 
     def select_action(self, state: GameState) -> Action:
         temp = (

@@ -59,7 +59,12 @@ class TestTreeReuseAndPlayoutCap:
         )
         samples, _, plies = run_self_play_game(model, config=cfg, seed=123)
         assert plies == 18 or plies > 0
-        assert len(samples) < plies
+        # All turns are recorded for value training, while only full-search turns get policy_weight > 0
+        assert len(samples) == plies
+        full_count = sum(1 for s in samples if s.policy_weight > 0.0)
+        fast_count = sum(1 for s in samples if s.policy_weight == 0.0)
+        assert 0 < full_count < plies
+        assert fast_count > 0
         for s in samples:
             assert abs(float(s.policy_target.sum()) - 1.0) < 1e-5
 

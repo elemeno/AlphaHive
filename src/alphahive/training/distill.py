@@ -60,6 +60,8 @@ def load_distillation_samples(
     value_discount: float = 0.995,
     winners_only: bool = False,
     max_games: int | None = None,
+    exclude_game_ids: set[str] | frozenset[str] | None = None,
+    exclude_stages: Sequence[str] = (),
 ) -> tuple[list[TrainingSample], dict[str, int]]:
     """Replay high-Elo JSONL games and extract supervised ``TrainingSample`` objects.
 
@@ -75,6 +77,8 @@ def load_distillation_samples(
     games_used = 0
     games_skipped_error = 0
     seen_game_ids: set[str] = set()
+    excluded_ids = set(exclude_game_ids) if exclude_game_ids else set()
+    excluded_stages = {s.strip().lower() for s in exclude_stages if s and s.strip()}
 
     eps = max(0.0, min(0.5, float(policy_smoothing)))
     discount = max(0.0, min(1.0, float(value_discount)))
@@ -95,7 +99,11 @@ def load_distillation_samples(
 
                 games_scanned += 1
                 gid = str(record.get("game_id") or "")
-                if gid and gid in seen_game_ids:
+                if gid and (gid in seen_game_ids or gid in excluded_ids):
+                    continue
+
+                stage = str(record.get("stage") or "").strip().lower()
+                if excluded_stages and stage in excluded_stages:
                     continue
 
                 result = _parse_game_result(record)

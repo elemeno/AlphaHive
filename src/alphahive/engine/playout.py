@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from alphahive.core.state import GameState
 from alphahive.core.types import Action, Color, GameConfig, GameResult
@@ -30,6 +31,21 @@ class MatchStats:
     total_games: int = 0
     total_plies: int = 0
     elapsed_seconds: float = 0.0
+    pair_scores: list[float] = field(default_factory=list)
+
+    @property
+    def score_rate(self) -> float:
+        return (self.agent_a_wins + 0.5 * self.draws) / self.total_games if self.total_games else 0.0
+
+    @property
+    def paired_se(self) -> float | None:
+        """Standard error of mean score across paired color-swapped openings."""
+        n = len(self.pair_scores)
+        if n < 2:
+            return None
+        mean = sum(self.pair_scores) / n
+        var = sum((x - mean) ** 2 for x in self.pair_scores) / (n - 1)
+        return math.sqrt(var / n)
 
     @property
     def avg_plies(self) -> float:
@@ -51,13 +67,17 @@ def play_game(
     config: GameConfig | None = None,
     max_plies: int = 200,
     validate_each_ply: bool = False,
+    initial_state: GameState | None = None,
 ) -> GameRecord:
     """Play a complete game between ``white`` and ``black`` agents."""
-    base_cfg = config or GameConfig()
-    effective_cfg = (
-        base_cfg if base_cfg.max_plies is not None else replace(base_cfg, max_plies=max_plies)
-    )
-    state = GameState(effective_cfg)
+    if initial_state is not None:
+        state = initial_state.clone()
+    else:
+        base_cfg = config or GameConfig()
+        effective_cfg = (
+            base_cfg if base_cfg.max_plies is not None else replace(base_cfg, max_plies=max_plies)
+        )
+        state = GameState(effective_cfg)
     actions_taken: list[Action] = []
 
     while not state.is_terminal:

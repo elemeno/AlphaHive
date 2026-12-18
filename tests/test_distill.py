@@ -105,6 +105,14 @@ def test_trainer_mixed_batch_and_warmup_with_distill(tmp_path: Path) -> None:
     wstats = trainer.warmup_from_distill(steps=2, batch_size=4)
     assert wstats["steps"] == 2
     assert np.isfinite(wstats["avg_loss"])
+    assert wstats["replay_samples"] == 0
+    assert wstats["distill_samples"] == 8
+
+    # When update_best=False, warmup updates challenger (self.model) but keeps champion (best_model)
+    champ_before = {k: v.clone() for k, v in trainer.best_model.state_dict().items()}
+    trainer.warmup_from_distill(steps=2, batch_size=4, update_best=False)
+    for k, v in champ_before.items():
+        assert torch.equal(v, trainer.best_model.state_dict()[k])
 
     metrics = trainer.run()
     assert len(metrics) == 1

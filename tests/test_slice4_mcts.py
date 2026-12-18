@@ -49,7 +49,9 @@ class TestMCTSCore:
         )
         chosen, pi, root = mcts.search(state)
         assert chosen == winning_move
-        assert root.visit_count == 60
+        assert 1 <= root.visit_count <= 60
+        assert root.proven_value == -1  # proven loss for root's parent == proven win for root.player
+        assert root.children[winning_move].proven_value == 1
         assert abs(sum(pi.values()) - 1.0) < 1e-6
         assert root.children[winning_move].q_value > 0.9
 
@@ -57,6 +59,22 @@ class TestMCTSCore:
         after = state.clone()
         after.apply_action(chosen, validate=True)
         assert after.result() is GameResult.WHITE_WINS
+
+    def test_mcts_uses_full_budget_on_unresolved_position(self) -> None:
+        state = GameState()
+        state.apply_action(Action.place(PieceType.QUEEN, (0, 0)))
+        state.apply_action(Action.place(PieceType.QUEEN, (1, 0)))
+
+        mcts = MCTS(
+            evaluator=HeuristicEvaluator(),
+            config=MCTSConfig(num_simulations=25, c_puct=1.5, temperature=0.0),
+            seed=42,
+        )
+        chosen, pi, root = mcts.search(state)
+        assert chosen in state.legal_actions()
+        assert root.proven_value is None
+        assert root.visit_count == 25
+        assert abs(sum(pi.values()) - 1.0) < 1e-6
 
     def test_dirichlet_noise_and_temperature_sampling(self) -> None:
         state = GameState()

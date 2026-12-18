@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -32,6 +33,13 @@ from alphahive.training.distill import load_distillation_samples
 from alphahive.training.inference_server import GPUSelfPlayPool
 from alphahive.training.parallel import SelfPlayPool
 from alphahive.training.selfplay import SelfPlayConfig
+from alphahive.training.validation import (
+    ValidationResult,
+    ValidationSample,
+    evaluate_validation_set,
+    load_exclusion_manifest,
+    load_validation_samples,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +52,10 @@ class TrainConfig:
     weight_decay: float = 1e-4
     batch_size: int = 64
     train_steps_per_iter: int = 20
+    target_replay_ratio: float | None = None  # If > 0, derive steps from new_samples * ratio / batch_size
+    min_train_steps: int = 10
+    max_train_steps: int = 200
+    ema_decay: float = 0.0  # e.g. 0.99 for exponential moving average weights used in self-play/eval
     games_per_iter: int = 4
     num_workers: int = 1
     use_gpu_inference: bool = False
@@ -65,12 +77,20 @@ class TrainConfig:
     benchmark_mcts_sims: int = 40
     milestone_checkpoint: str | None = None
     milestone_games: int = 6
+    ladder_checkpoints: tuple[str, ...] = ()
+    ladder_games: int = 16
     sparring_stop_threshold: float | None = 0.70
     distill_games_paths: tuple[str, ...] = ()
     distill_min_rating: float = 2200.0
     distill_ratio: float = 0.15
     distill_policy_smoothing: float = 0.05
     distill_warmup_steps: int = 0
+    val_games_paths: tuple[str, ...] = ()
+    val_min_rating: float = 2200.0
+    val_fraction: float = 0.10
+    val_max_samples: int = 2000
+    val_every: int = 1
+    exclude_game_ids_path: str | None = None
     target_vs_heuristic: float | None = None
     save_buffer_every: int = 1
     keep_last_checkpoints: int = 5  # Rolling window of recent ckpt_iter_*.pt to keep (<=0 = keep all)
@@ -99,8 +119,17 @@ class IterationMetrics:
     learning_rate: float
     elapsed_seconds: float
     games_per_min: float = 0.0
+    selfplay_seconds: float = 0.0
+    train_seconds: float = 0.0
+    arena_seconds: float = 0.0
+    benchmark_seconds: float = 0.0
+    val_seconds: float = 0.0
+    checkpoint_seconds: float = 0.0
+    train_steps: int = 0
+    best_model_iteration: int = 0
     arena_result: ArenaResult | None = None
     benchmark_result: BenchmarkResult | None = None
+    validation_result: ValidationResult | None = None
 
 
 def train_step(
@@ -130,20 +159,52 @@ def train_step(
     target_values = torch.tensor(
         [s.value_target for s in samples], dtype=torch.float32, device=device
     )
-    target_pis = [
-        torch.from_numpy(s.policy_target).to(device=device, dtype=torch.float32)
-        for s in samples
-    ]
+    flat_target_pi = torch.from_numpy(
+        np.concatenate([s.policy_target for s in samples], axis=0)
+    ).to(device=device, dtype=torch.float32)
 
     optimizer.zero_grad()
-    logits_list, pred_values = model(batch)
+    flat_logits, pred_values, wdl_logits = model.forward_training(batch)
 
-    value_loss = F.mse_loss(pred_values, target_values)
-    policy_losses = [
-        -(pi * F.log_softmax(logits, dim=-1)).sum()
-        for pi, logits in zip(target_pis, logits_list)
-    ]
-    policy_loss = torch.stack(policy_losses).mean()
+    if model.config.use_wdl_value_head and wdl_logits is not None:
+        # Map scalar z in [-1, 1] to soft [Loss, Draw, Win] target with E[WDL] == z
+        z = target_values.clamp(-1.0, 1.0)
+        p_win = z.clamp(min=0.0)
+        p_loss = (-z).clamp(min=0.0)
+        p_draw = 1.0 - p_win - p_loss
+        wdl_targets = torch.stack([p_loss, p_draw, p_win], dim=-1)
+        value_loss = -(wdl_targets * F.log_softmax(wdl_logits.float(), dim=-1)).sum(dim=-1).mean()
+    else:
+        value_loss = F.mse_loss(pred_values.float(), target_values)
+
+    # Vectorized padded-masked policy cross-entropy (avoids per-sample Python loop)
+    bs = batch.batch_size
+    max_a = max(batch.action_counts)
+    counts = torch.tensor(batch.action_counts, dtype=torch.int64, device=device)
+    offsets = torch.cumsum(counts, dim=0) - counts
+    pos_in_graph = torch.arange(flat_logits.shape[0], device=device) - offsets[batch.action_batch]
+
+    padded_logits = torch.full((bs, max_a), float("-inf"), dtype=torch.float32, device=device)
+    padded_logits[batch.action_batch, pos_in_graph] = flat_logits.float()
+    padded_pi = torch.zeros((bs, max_a), dtype=torch.float32, device=device)
+    padded_pi[batch.action_batch, pos_in_graph] = flat_target_pi
+    valid_mask = torch.zeros((bs, max_a), dtype=torch.bool, device=device)
+    valid_mask[batch.action_batch, pos_in_graph] = True
+
+    log_probs = F.log_softmax(padded_logits, dim=-1)
+    safe_log_probs = torch.where(valid_mask, log_probs, torch.zeros_like(log_probs))
+    per_sample_policy_loss = -(padded_pi * safe_log_probs).sum(dim=-1)
+
+    policy_weights = torch.tensor(
+        [float(getattr(s, "policy_weight", 1.0)) for s in samples],
+        dtype=torch.float32,
+        device=device,
+    )
+    pw_sum = policy_weights.sum()
+    if float(pw_sum.item()) > 0.0:
+        policy_loss = (per_sample_policy_loss * policy_weights).sum() / pw_sum
+    else:
+        policy_loss = torch.zeros((), dtype=torch.float32, device=device)
     total_loss = policy_loss + value_loss_weight * value_loss
 
     total_loss.backward()
@@ -198,6 +259,16 @@ def _gnn_config_from_dict(
             d["node_feat_dim"] = int(state_dict["node_encoder.0.weight"].shape[1])
         else:
             d["node_feat_dim"] = 21
+    if "global_feat_dim" not in d:
+        if state_dict is not None and "global_encoder.0.weight" in state_dict:
+            d["global_feat_dim"] = int(state_dict["global_encoder.0.weight"].shape[1])
+        else:
+            d["global_feat_dim"] = 22
+    if "use_wdl_value_head" not in d:
+        if state_dict is not None and "value_head.2.weight" in state_dict:
+            d["use_wdl_value_head"] = int(state_dict["value_head.2.weight"].shape[0]) == 3
+        else:
+            d["use_wdl_value_head"] = False
     return GNNConfig(**d)
 
 
@@ -272,6 +343,10 @@ class AlphaZeroTrainer:
         self.model = model.to(self.train_device)
         self.best_model = copy.deepcopy(self.model).to("cpu")
         self.best_model.eval()
+        self.ema_model: HiveGNN | None = None
+        if self.train_config.ema_decay > 0.0:
+            self.ema_model = copy.deepcopy(self.model).to("cpu")
+            self.ema_model.eval()
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(),
             lr=self.train_config.lr,
@@ -286,6 +361,8 @@ class AlphaZeroTrainer:
         self._rng = random.Random(self.train_config.seed)
         self.iteration = 0
         self.total_games_played = 0
+        self.best_model_iteration = 0
+        self._buffer_saved_iteration = 0
         self._stop_requested = False
         self._sparring_disabled = False
         self._sparring_threshold_hits = 0
@@ -297,6 +374,30 @@ class AlphaZeroTrainer:
                 self._milestone_model, ms_payload = load_checkpoint(ms_path, device="cpu")
                 self._milestone_label = f"{ms_path.name} (iter {ms_payload.get('iteration', '?')})"
 
+        self._ladder_models: list[tuple[str, HiveGNN]] = []
+        for raw_lp in self.train_config.ladder_checkpoints:
+            lp = Path(raw_lp)
+            if lp.exists():
+                lm, l_payload = load_checkpoint(lp, device="cpu")
+                self._ladder_models.append((f"{lp.name} (iter {l_payload.get('iteration', '?')})", lm))
+
+        self._excluded_game_ids: set[str] = set()
+        if self.train_config.exclude_game_ids_path is not None:
+            self._excluded_game_ids |= load_exclusion_manifest(self.train_config.exclude_game_ids_path)
+
+        self._val_samples: list[ValidationSample] = []
+        self._val_stats: dict[str, int] = {}
+        if self.train_config.val_games_paths:
+            self._val_samples, heldout_ids, self._val_stats = load_validation_samples(
+                self.train_config.val_games_paths,
+                expansions=self.selfplay_config.expansions,
+                min_rating=self.train_config.val_min_rating,
+                val_fraction=self.train_config.val_fraction,
+                max_samples=self.train_config.val_max_samples,
+                seed=self.train_config.seed,
+            )
+            self._excluded_game_ids |= heldout_ids
+
         self._distill_samples: list[TrainingSample] = []
         self._distill_stats: dict[str, int] = {}
         if self.train_config.distill_games_paths:
@@ -306,11 +407,44 @@ class AlphaZeroTrainer:
                 min_rating=self.train_config.distill_min_rating,
                 policy_smoothing=self.train_config.distill_policy_smoothing,
                 value_discount=self.selfplay_config.value_discount,
+                exclude_game_ids=self._excluded_game_ids or None,
             )
 
     def request_stop(self) -> None:
         """Signal the training loop to stop cleanly after the current iteration."""
         self._stop_requested = True
+
+    def _update_ema(self) -> None:
+        """Update exponential moving average copy of ``self.model`` weights on CPU."""
+        if self.ema_model is None or self.train_config.ema_decay <= 0.0:
+            return
+        d = float(self.train_config.ema_decay)
+        with torch.no_grad():
+            for ema_p, p in zip(self.ema_model.parameters(), self.model.parameters()):
+                ema_p.mul_(d).add_(p.detach().cpu(), alpha=1.0 - d)
+            for ema_b, b in zip(self.ema_model.buffers(), self.model.buffers()):
+                ema_b.copy_(b.detach().cpu())
+
+    def _sample_mixed_batch_with_counts(
+        self,
+        batch_size: int,
+        *,
+        distill_ratio: float | None = None,
+    ) -> tuple[list[TrainingSample], int, int]:
+        """Sample a mini-batch and return ``(samples, replay_count, distill_count)``."""
+        ratio = self.train_config.distill_ratio if distill_ratio is None else distill_ratio
+        if not self._distill_samples or ratio <= 0.0:
+            buf_part = self.buffer.sample(batch_size, rng=self._rng)
+            return buf_part, len(buf_part), 0
+        if len(self.buffer) == 0:
+            n_d = min(batch_size, len(self._distill_samples))
+            return self._rng.sample(self._distill_samples, n_d), 0, n_d
+        n_distill = max(1, min(batch_size - 1, int(round(batch_size * ratio))))
+        n_distill = min(n_distill, len(self._distill_samples))
+        n_buf = batch_size - n_distill
+        buf_part = self.buffer.sample(n_buf, rng=self._rng)
+        distill_part = self._rng.sample(self._distill_samples, n_distill)
+        return buf_part + distill_part, len(buf_part), len(distill_part)
 
     def _sample_mixed_batch(
         self,
@@ -319,18 +453,10 @@ class AlphaZeroTrainer:
         distill_ratio: float | None = None,
     ) -> list[TrainingSample]:
         """Sample a mini-batch mixing self-play replay buffer and optional high-Elo distillation."""
-        ratio = self.train_config.distill_ratio if distill_ratio is None else distill_ratio
-        if not self._distill_samples or ratio <= 0.0:
-            return self.buffer.sample(batch_size, rng=self._rng)
-        if len(self.buffer) == 0:
-            n_d = min(batch_size, len(self._distill_samples))
-            return self._rng.sample(self._distill_samples, n_d)
-        n_distill = max(1, min(batch_size - 1, int(round(batch_size * ratio))))
-        n_distill = min(n_distill, len(self._distill_samples))
-        n_buf = batch_size - n_distill
-        buf_part = self.buffer.sample(n_buf, rng=self._rng)
-        distill_part = self._rng.sample(self._distill_samples, n_distill)
-        return buf_part + distill_part
+        samples, _, _ = self._sample_mixed_batch_with_counts(
+            batch_size, distill_ratio=distill_ratio
+        )
+        return samples
 
     def warmup_from_distill(
         self,
@@ -338,17 +464,36 @@ class AlphaZeroTrainer:
         *,
         batch_size: int | None = None,
         distill_ratio: float = 0.50,
+        update_best: bool | None = None,
     ) -> dict[str, float]:
-        """Run a 50/50 self-play + high-Elo distillation warmup pass without overwriting self-play."""
+        """Run a self-play + high-Elo distillation warmup pass.
+
+        When ``update_best`` is None, ``best_model`` is updated only if arena
+        gating is disabled (``arena_games <= 0``); otherwise the warmed-up
+        weights remain in the challenger slot (``self.model``) until promoted.
+        """
         if not self._distill_samples or steps <= 0:
-            return {"steps": 0, "avg_loss": 0.0, "avg_policy_loss": 0.0, "avg_value_loss": 0.0}
+            return {
+                "steps": 0,
+                "avg_loss": 0.0,
+                "avg_policy_loss": 0.0,
+                "avg_value_loss": 0.0,
+                "replay_samples": 0,
+                "distill_samples": 0,
+            }
 
         bs = batch_size or self.train_config.batch_size
         loss_sum = 0.0
         pol_sum = 0.0
         val_sum = 0.0
+        replay_total = 0
+        distill_total = 0
         for _ in range(steps):
-            batch_samples = self._sample_mixed_batch(bs, distill_ratio=distill_ratio)
+            batch_samples, n_buf, n_distill = self._sample_mixed_batch_with_counts(
+                bs, distill_ratio=distill_ratio
+            )
+            replay_total += n_buf
+            distill_total += n_distill
             stats = train_step(
                 self.model,
                 self.optimizer,
@@ -363,13 +508,20 @@ class AlphaZeroTrainer:
             pol_sum += stats["policy_loss"]
             val_sum += stats["value_loss"]
 
-        self.best_model = copy.deepcopy(self.model).to("cpu")
-        self.best_model.eval()
+        should_update_best = (
+            (self.train_config.arena_games <= 0) if update_best is None else update_best
+        )
+        if should_update_best:
+            self.best_model = copy.deepcopy(self.model).to("cpu")
+            self.best_model.eval()
+            self.best_model_iteration = self.iteration
         return {
             "steps": steps,
             "avg_loss": loss_sum / steps,
             "avg_policy_loss": pol_sum / steps,
             "avg_value_loss": val_sum / steps,
+            "replay_samples": replay_total,
+            "distill_samples": distill_total,
         }
 
     def pretrain_from_buffer(
@@ -427,8 +579,11 @@ class AlphaZeroTrainer:
         }
 
     def save_full_state(self, checkpoint_dir: str | Path, *, save_buffer: bool = True) -> Path:
-        """Atomically save full resumable training state (model, best, optimizer, scheduler, buffer)."""
+        """Atomically save full resumable training state (model, best, optimizer, scheduler, RNGs, buffer)."""
         ckpt_dir = Path(checkpoint_dir)
+        if save_buffer and len(self.buffer) > 0:
+            self.buffer.save(ckpt_dir / "replay_buffer.pkl")
+            self._buffer_saved_iteration = self.iteration
         state_payload: dict[str, Any] = {
             "gnn_config": asdict(self.model.config),
             "model_state_dict": self.model.state_dict(),
@@ -437,10 +592,16 @@ class AlphaZeroTrainer:
             "scheduler_state_dict": self.scheduler.state_dict(),
             "iteration": self.iteration,
             "total_games_played": self.total_games_played,
+            "best_model_iteration": self.best_model_iteration,
+            "buffer_saved_iteration": self._buffer_saved_iteration,
+            "sparring_disabled": self._sparring_disabled,
+            "sparring_threshold_hits": self._sparring_threshold_hits,
+            "python_rng_state": self._rng.getstate(),
+            "torch_rng_state": torch.get_rng_state(),
         }
+        if self.ema_model is not None:
+            state_payload["ema_model_state_dict"] = self.ema_model.state_dict()
         state_path = _atomic_torch_save(state_payload, ckpt_dir / "latest_state.pt")
-        if save_buffer and len(self.buffer) > 0:
-            self.buffer.save(ckpt_dir / "replay_buffer.pkl")
         return state_path
 
     def resume_from_dir(self, checkpoint_dir: str | Path, *, reset_lr: bool = False) -> bool:
@@ -466,6 +627,17 @@ class AlphaZeroTrainer:
         self.best_model.load_state_dict(payload["best_model_state_dict"])
         self.best_model.eval()
 
+        if self.train_config.ema_decay > 0.0:
+            self.ema_model = HiveGNN(cfg).to("cpu")
+            ema_sd = payload.get("ema_model_state_dict")
+            if ema_sd is not None:
+                self.ema_model.load_state_dict(ema_sd)
+            else:
+                self.ema_model.load_state_dict(payload["model_state_dict"])
+            self.ema_model.eval()
+        else:
+            self.ema_model = None
+
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(),
             lr=self.train_config.lr,
@@ -488,6 +660,17 @@ class AlphaZeroTrainer:
 
         self.iteration = int(payload.get("iteration", 0))
         self.total_games_played = int(payload.get("total_games_played", 0))
+        self.best_model_iteration = int(payload.get("best_model_iteration", self.iteration))
+        self._buffer_saved_iteration = int(payload.get("buffer_saved_iteration", 0))
+        self._sparring_disabled = bool(payload.get("sparring_disabled", False))
+        self._sparring_threshold_hits = int(payload.get("sparring_threshold_hits", 0))
+
+        py_rng_state = payload.get("python_rng_state")
+        if py_rng_state is not None:
+            self._rng.setstate(py_rng_state)
+        torch_rng_state = payload.get("torch_rng_state")
+        if torch_rng_state is not None:
+            torch.set_rng_state(torch_rng_state.to(device="cpu", dtype=torch.uint8))
 
         buf_path = ckpt_dir / "replay_buffer.pkl"
         if buf_path.exists():
@@ -513,6 +696,7 @@ class AlphaZeroTrainer:
             else self.selfplay_config
         )
 
+        t_sp0 = time.perf_counter()
         if gpu_pool is not None:
             samples, results, plies_list = gpu_pool.generate(
                 sp_source,
@@ -536,6 +720,7 @@ class AlphaZeroTrainer:
                     config=iter_sp_cfg,
                     base_seed=base_seed,
                 )
+        selfplay_seconds = time.perf_counter() - t_sp0
 
         self.buffer.extend(samples)
         samples_generated = len(samples)
@@ -546,10 +731,30 @@ class AlphaZeroTrainer:
         avg_plies = sum(plies_list) / max(1, len(plies_list))
 
         # Train on replay buffer batches on M4 Max MPS (or configured device)
+        t_tr0 = time.perf_counter()
         loss_sum = 0.0
         pol_sum = 0.0
         val_sum = 0.0
-        steps = self.train_config.train_steps_per_iter if len(self.buffer) > 0 else 0
+        if len(self.buffer) == 0:
+            steps = 0
+        elif (
+            self.train_config.target_replay_ratio is not None
+            and self.train_config.target_replay_ratio > 0.0
+            and samples_generated > 0
+        ):
+            raw_steps = int(
+                round(
+                    samples_generated
+                    * self.train_config.target_replay_ratio
+                    / max(1, self.train_config.batch_size)
+                )
+            )
+            steps = max(
+                self.train_config.min_train_steps,
+                min(self.train_config.max_train_steps, raw_steps),
+            )
+        else:
+            steps = self.train_config.train_steps_per_iter
 
         for _ in range(steps):
             batch_samples = self._sample_mixed_batch(self.train_config.batch_size)
@@ -563,6 +768,7 @@ class AlphaZeroTrainer:
                 use_symmetry_augmentation=self.train_config.use_symmetry_augmentation,
                 rng=self._rng,
             )
+            self._update_ema()
             loss_sum += stats["loss"]
             pol_sum += stats["policy_loss"]
             val_sum += stats["value_loss"]
@@ -570,7 +776,10 @@ class AlphaZeroTrainer:
         current_lr = float(self.optimizer.param_groups[0]["lr"])
         if steps > 0 and self.scheduler.last_epoch < self.scheduler.T_max:
             self.scheduler.step()
+        train_seconds = time.perf_counter() - t_tr0
 
+        t_ar0 = time.perf_counter()
+        eval_candidate = self.ema_model if self.ema_model is not None else self.model
         arena_result: ArenaResult | None = None
         if self.train_config.arena_games > 0:
             arena_cfg = ArenaConfig(
@@ -583,19 +792,37 @@ class AlphaZeroTrainer:
                 tournament_rule_no_first_turn_queen=self.selfplay_config.tournament_rule_no_first_turn_queen,
             )
             arena_result = evaluate_models(
-                challenger=self.model,
+                challenger=eval_candidate,
                 champion=self.best_model,
                 config=arena_cfg,
                 seed=self.train_config.seed + self.iteration * 100_000,
                 pool=pool,
             )
             if arena_result.promoted:
-                self.best_model = copy.deepcopy(self.model).to("cpu")
+                self.best_model = copy.deepcopy(eval_candidate).to("cpu")
                 self.best_model.eval()
+                self.best_model_iteration = self.iteration
         else:
-            self.best_model = copy.deepcopy(self.model).to("cpu")
+            self.best_model = copy.deepcopy(eval_candidate).to("cpu")
             self.best_model.eval()
+            self.best_model_iteration = self.iteration
+        arena_seconds = time.perf_counter() - t_ar0
 
+        t_val0 = time.perf_counter()
+        validation_result: ValidationResult | None = None
+        if (
+            self._val_samples
+            and self.train_config.val_every > 0
+            and self.iteration % self.train_config.val_every == 0
+        ):
+            validation_result = evaluate_validation_set(
+                self.best_model,
+                self._val_samples,
+                device=self.train_device,
+            )
+        val_seconds = time.perf_counter() - t_val0
+
+        t_bm0 = time.perf_counter()
         benchmark_result: BenchmarkResult | None = None
         if (
             self.train_config.benchmark_every > 0
@@ -610,6 +837,8 @@ class AlphaZeroTrainer:
                 milestone_model=self._milestone_model,
                 milestone_label=self._milestone_label,
                 games_vs_milestone=self.train_config.milestone_games if self._milestone_model else 0,
+                ladder_models=self._ladder_models,
+                games_vs_ladder=self.train_config.ladder_games if self._ladder_models else 0,
                 mcts_sims=self.train_config.benchmark_sims,
                 max_plies=self.selfplay_config.max_plies,
                 expansions=self.selfplay_config.expansions,
@@ -637,6 +866,7 @@ class AlphaZeroTrainer:
                         )
                 else:
                     self._sparring_threshold_hits = 0
+        benchmark_seconds = time.perf_counter() - t_bm0
 
         elapsed = time.perf_counter() - t0
         metrics = IterationMetrics(
@@ -655,13 +885,23 @@ class AlphaZeroTrainer:
             learning_rate=current_lr,
             elapsed_seconds=round(elapsed, 3),
             games_per_min=round((self.train_config.games_per_iter / max(1e-6, elapsed)) * 60.0, 2),
+            selfplay_seconds=round(selfplay_seconds, 3),
+            train_seconds=round(train_seconds, 3),
+            arena_seconds=round(arena_seconds, 3),
+            benchmark_seconds=round(benchmark_seconds, 3),
+            val_seconds=round(val_seconds, 3),
+            train_steps=steps,
+            best_model_iteration=self.best_model_iteration,
             arena_result=arena_result,
             benchmark_result=benchmark_result,
+            validation_result=validation_result,
         )
 
         if self.train_config.checkpoint_dir is not None:
+            t_ck0 = time.perf_counter()
             ckpt_dir = Path(self.train_config.checkpoint_dir)
             ckpt_path = ckpt_dir / f"ckpt_iter_{self.iteration:04d}.pt"
+            is_champion = arena_result is None or arena_result.promoted
             save_checkpoint(
                 ckpt_path,
                 self.model,
@@ -670,6 +910,8 @@ class AlphaZeroTrainer:
                     "buffer_size": len(self.buffer),
                     "total_games_played": self.total_games_played,
                     "avg_loss": metrics.avg_loss,
+                    "is_champion": is_champion,
+                    "best_model_iteration": self.best_model_iteration,
                 },
             )
             prune_checkpoints(
@@ -693,6 +935,8 @@ class AlphaZeroTrainer:
                 and self.iteration % self.train_config.save_buffer_every == 0
             )
             self.save_full_state(ckpt_dir, save_buffer=should_save_buf)
+            metrics.checkpoint_seconds = round(time.perf_counter() - t_ck0, 3)
+            metrics.elapsed_seconds = round(time.perf_counter() - t0, 3)
             append_metrics_jsonl(ckpt_dir / "metrics.jsonl", metrics_to_dict(metrics))
 
         return metrics

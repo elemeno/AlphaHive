@@ -14,7 +14,7 @@ from alphahive.core.types import ALL_DIRECTIONS, Action, ActionType, Coord, Piec
 NUM_PIECE_TYPES = len(PieceType)  # 8 (5 base + 3 expansion slots)
 NUM_DIRECTIONS = 6
 NODE_FEAT_DIM = 22  # 21 base features + 1 Pillbug is_stunned feature
-GLOBAL_FEAT_DIM = 22
+GLOBAL_FEAT_DIM = 23  # 22 base features + 1 plies_remaining fraction toward max_plies cap
 
 # Action kind codes for graph-native policy head
 ACTION_KIND_PLACE = 0
@@ -197,6 +197,11 @@ def encode_state(state: GameState) -> EncodedGraph:
         if opp_q_node is not None
         else 0.0
     )
+    max_plies = state.config.max_plies
+    if max_plies is not None and max_plies > 0:
+        global_feats[22] = max(0.0, float(max_plies - state.ply)) / float(max_plies)
+    else:
+        global_feats[22] = 1.0
 
     return EncodedGraph(
         node_features=node_feats,
@@ -275,6 +280,13 @@ def collate_graph_batch(
         act_batch_list.append(np.full(n_acts, b, dtype=np.int64))
 
         node_offset += n_nodes
+
+    max_g_dim = max(gf.shape[-1] for gf in global_feats_list)
+    if any(gf.shape[-1] != max_g_dim for gf in global_feats_list):
+        global_feats_list = [
+            np.pad(gf, (0, max_g_dim - gf.shape[-1])) if gf.shape[-1] < max_g_dim else gf
+            for gf in global_feats_list
+        ]
 
     return GraphBatch(
         node_features=torch.from_numpy(np.concatenate(node_feats_list, axis=0)),
