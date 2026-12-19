@@ -127,14 +127,21 @@ class IterationMetrics:
     val_seconds: float = 0.0
     checkpoint_seconds: float = 0.0
     train_steps: int = 0
+    policy_samples_generated: int = 0
+    policy_samples_consumed: int = 0
+    value_samples_consumed: int = 0
     best_model_iteration: int = 0
     arena_result: ArenaResult | None = None
     benchmark_result: BenchmarkResult | None = None
     validation_result: ValidationResult | None = None
     raw_validation_result: ValidationResult | None = None
     ema_validation_result: ValidationResult | None = None
+    sp_val_samples_count: int = 0
+    sp_val_policy_count: int = 0
     sp_val_policy_kl: float | None = None
     sp_val_value_loss: float | None = None
+    sp_samegen_policy_kl: float | None = None
+    sp_samegen_value_loss: float | None = None
     sp_train_eval_policy_kl: float | None = None
     sp_train_eval_value_loss: float | None = None
 
@@ -444,10 +451,10 @@ class AlphaZeroTrainer:
     @torch.no_grad()
     def _evaluate_samples_loss(
         self, model: HiveGNN, samples: list[TrainingSample]
-    ) -> tuple[float, float]:
-        """Evaluate ``model`` in eval mode on ``samples`` returning ``(policy_kl, value_loss)``."""
+    ) -> tuple[float | None, float, int]:
+        """Evaluate ``model`` in eval mode returning ``(policy_kl_or_none, value_loss, active_policy_count)``."""
         if not samples:
-            return 0.0, 0.0
+            return None, 0.0, 0
         was_training = model.training
         model.eval()
         bs = max(1, self.train_config.batch_size)
@@ -455,19 +462,22 @@ class AlphaZeroTrainer:
         kl_den = 0.0
         val_num = 0.0
         n_total = 0
+        active_pol = 0
         for start in range(0, len(samples), bs):
             chunk = samples[start : start + bs]
             _ce, kl, v_loss, pw_sum = _compute_batch_losses(model, chunk, self.train_device)
             pw_val = float(pw_sum.item())
             kl_num += float(kl.item()) * pw_val
             kl_den += pw_val
+            active_pol += sum(1 for s in chunk if float(getattr(s, "policy_weight", 1.0)) > 0.0)
             val_num += float(v_loss.item()) * len(chunk)
             n_total += len(chunk)
         if was_training:
             model.train()
         return (
-            round(kl_num / max(1e-6, kl_den), 4) if kl_den > 0.0 else 0.0,
+            round(kl_num / kl_den, 4) if kl_den > 1e-9 else None,
             round(val_num / max(1, n_total), 4),
+            active_pol,
         )
 
     def _sync_ema_from_model(self) -> None:
@@ -813,6 +823,48 @@ class AlphaZeroTrainer:
                 )
         selfplay_seconds = time.perf_counter() - t_sp0
 
+        # Generate held-out self-play validation games from the EXACT pre-update sp_source
+        # while isolating torch RNG so validation never perturbs subsequent training.
+        val_sp_samples: list[TrainingSample] = []
+        val_sp_gen_seconds = 0.0
+        if (
+            self.train_config.selfplay_val_games > 0
+            and self.train_config.val_every > 0
+            and self.iteration % self.train_config.val_every == 0
+        ):
+            t_vgen0 = time.perf_counter()
+            torch_rng_snap = torch.get_rng_state()
+            sp_val_seed = (
+                self.train_config.seed * 7919 + 1_000_000_000 + self.iteration * 10_000
+            )
+            try:
+                if gpu_pool is not None:
+                    val_sp_samples, _, _ = gpu_pool.generate(
+                        sp_source,
+                        num_games=self.train_config.selfplay_val_games,
+                        config=iter_sp_cfg,
+                        device=self.train_device,
+                        base_seed=sp_val_seed,
+                    )
+                elif pool is not None:
+                    val_sp_samples, _, _ = pool.generate(
+                        sp_source,
+                        num_games=self.train_config.selfplay_val_games,
+                        config=iter_sp_cfg,
+                        base_seed=sp_val_seed,
+                    )
+                else:
+                    with SelfPlayPool(num_workers=self.train_config.num_workers) as temp_pool:
+                        val_sp_samples, _, _ = temp_pool.generate(
+                            sp_source,
+                            num_games=self.train_config.selfplay_val_games,
+                            config=iter_sp_cfg,
+                            base_seed=sp_val_seed,
+                        )
+            finally:
+                torch.set_rng_state(torch_rng_snap)
+            val_sp_gen_seconds = time.perf_counter() - t_vgen0
+
         self.buffer.extend(samples)
         samples_generated = len(samples)
         self.total_games_played += len(results)
@@ -856,8 +908,14 @@ class AlphaZeroTrainer:
             if self.train_config.ema_decay > 0.0
             else None
         )
+        policy_samples_consumed = 0
+        value_samples_consumed = 0
         for _ in range(steps):
             batch_samples = self._sample_mixed_batch(self.train_config.batch_size)
+            value_samples_consumed += len(batch_samples)
+            policy_samples_consumed += sum(
+                1 for s in batch_samples if float(getattr(s, "policy_weight", 1.0)) > 0.0
+            )
             stats = train_step(
                 self.model,
                 self.optimizer,
@@ -916,8 +974,12 @@ class AlphaZeroTrainer:
         validation_result: ValidationResult | None = None
         raw_validation_result: ValidationResult | None = None
         ema_validation_result: ValidationResult | None = None
+        sp_val_samples_count = len(val_sp_samples)
+        sp_val_policy_count = 0
         sp_val_policy_kl: float | None = None
         sp_val_value_loss: float | None = None
+        sp_samegen_policy_kl: float | None = None
+        sp_samegen_value_loss: float | None = None
         sp_train_eval_policy_kl: float | None = None
         sp_train_eval_value_loss: float | None = None
         if (
@@ -946,49 +1008,27 @@ class AlphaZeroTrainer:
                     self._val_samples,
                     device=self.train_device,
                 )
-        if (
-            self.train_config.selfplay_val_games > 0
-            and self.train_config.val_every > 0
-            and self.iteration % self.train_config.val_every == 0
-        ):
-            # Independent seed stream (never collides with training self-play seeds)
-            sp_val_seed = (
-                self.train_config.seed * 7919 + 1_000_000_000 + self.iteration * 10_000
+        if val_sp_samples:
+            # Dedicated validation RNG so baseline sampling never perturbs training RNG
+            val_rng = random.Random(self.train_config.seed * 104729 + self.iteration)
+            sp_val_policy_kl, sp_val_value_loss, sp_val_policy_count = self._evaluate_samples_loss(
+                self.model, val_sp_samples
             )
-            if gpu_pool is not None:
-                val_sp_samples, _, _ = gpu_pool.generate(
-                    sp_source,
-                    num_games=self.train_config.selfplay_val_games,
-                    config=iter_sp_cfg,
-                    device=self.train_device,
-                    base_seed=sp_val_seed,
+            if samples:
+                samegen_subset = (
+                    val_rng.sample(samples, len(val_sp_samples))
+                    if len(samples) > len(val_sp_samples)
+                    else samples
                 )
-            elif pool is not None:
-                val_sp_samples, _, _ = pool.generate(
-                    sp_source,
-                    num_games=self.train_config.selfplay_val_games,
-                    config=iter_sp_cfg,
-                    base_seed=sp_val_seed,
+                sp_samegen_policy_kl, sp_samegen_value_loss, _ = self._evaluate_samples_loss(
+                    self.model, samegen_subset
                 )
-            else:
-                with SelfPlayPool(num_workers=self.train_config.num_workers) as temp_pool:
-                    val_sp_samples, _, _ = temp_pool.generate(
-                        sp_source,
-                        num_games=self.train_config.selfplay_val_games,
-                        config=iter_sp_cfg,
-                        base_seed=sp_val_seed,
-                    )
-            if val_sp_samples:
-                # Score raw self.model on fresh held-out games vs a matched replay sample
-                sp_val_policy_kl, sp_val_value_loss = self._evaluate_samples_loss(
-                    self.model, val_sp_samples
+            if len(self.buffer) > 0:
+                matched_buf = self.buffer.sample(len(val_sp_samples), rng=val_rng)
+                sp_train_eval_policy_kl, sp_train_eval_value_loss, _ = (
+                    self._evaluate_samples_loss(self.model, matched_buf)
                 )
-                if len(self.buffer) > 0:
-                    matched_buf = self.buffer.sample(len(val_sp_samples), rng=self._rng)
-                    sp_train_eval_policy_kl, sp_train_eval_value_loss = (
-                        self._evaluate_samples_loss(self.model, matched_buf)
-                    )
-        val_seconds = time.perf_counter() - t_val0
+        val_seconds = val_sp_gen_seconds + (time.perf_counter() - t_val0)
 
         t_bm0 = time.perf_counter()
         benchmark_result: BenchmarkResult | None = None
@@ -1059,14 +1099,21 @@ class AlphaZeroTrainer:
             benchmark_seconds=round(benchmark_seconds, 3),
             val_seconds=round(val_seconds, 3),
             train_steps=steps,
+            policy_samples_generated=policy_samples_generated,
+            policy_samples_consumed=policy_samples_consumed,
+            value_samples_consumed=value_samples_consumed,
             best_model_iteration=self.best_model_iteration,
             arena_result=arena_result,
             benchmark_result=benchmark_result,
             validation_result=validation_result,
             raw_validation_result=raw_validation_result,
             ema_validation_result=ema_validation_result,
+            sp_val_samples_count=sp_val_samples_count,
+            sp_val_policy_count=sp_val_policy_count,
             sp_val_policy_kl=sp_val_policy_kl,
             sp_val_value_loss=sp_val_value_loss,
+            sp_samegen_policy_kl=sp_samegen_policy_kl,
+            sp_samegen_value_loss=sp_samegen_value_loss,
             sp_train_eval_policy_kl=sp_train_eval_policy_kl,
             sp_train_eval_value_loss=sp_train_eval_value_loss,
         )

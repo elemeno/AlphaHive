@@ -233,5 +233,61 @@ def test_selfplay_val_logs_raw_model_kl_and_replay_baseline(tmp_path: Path) -> N
     m = hist[0]
     assert m.sp_val_policy_kl is not None and m.sp_val_policy_kl >= 0.0
     assert m.sp_val_value_loss is not None and m.sp_val_value_loss >= 0.0
+    assert m.sp_samegen_value_loss is not None and m.sp_samegen_value_loss >= 0.0
     assert m.sp_train_eval_policy_kl is not None and m.sp_train_eval_policy_kl >= 0.0
     assert m.sp_train_eval_value_loss is not None and m.sp_train_eval_value_loss >= 0.0
+    assert m.sp_val_samples_count > 0
+    assert m.policy_samples_consumed > 0
+    assert m.value_samples_consumed > 0
+
+    # All-zero policy weights return None for policy KL instead of 0.0
+    val_only = [_make_sample(1.0, policy_weight=0.0), _make_sample(-1.0, policy_weight=0.0)]
+    kl_none, v_loss, active_pol = trainer._evaluate_samples_loss(trainer.model, val_only)
+    assert kl_none is None
+    assert v_loss >= 0.0
+    assert active_pol == 0
+
+
+def test_selfplay_validation_does_not_perturb_subsequent_training_weights(tmp_path: Path) -> None:
+    gnn_cfg = GNNConfig(hidden_dim=16, num_layers=1)
+    sp_cfg = SelfPlayConfig(num_simulations=4, fast_simulations=2, full_search_prob=1.0, max_plies=8)
+
+    def _run_with_val(val_games: int, sub: str) -> dict[str, torch.Tensor]:
+        torch.manual_seed(1)
+        trainer = AlphaZeroTrainer(
+            model=HiveGNN(gnn_cfg),
+            train_config=TrainConfig(
+                num_iterations=2,
+                games_per_iter=2,
+                num_workers=1,
+                train_steps_per_iter=2,
+                batch_size=4,
+                seed=1,
+                selfplay_val_games=val_games,
+                val_every=1,
+                train_device="cpu",
+                checkpoint_dir=str(tmp_path / sub),
+            ),
+            selfplay_config=sp_cfg,
+        )
+        trainer.run()
+        return {k: v.detach().cpu().clone() for k, v in trainer.model.state_dict().items()}
+
+    w_off = _run_with_val(0, "val_off")
+    w_on = _run_with_val(1, "val_on")
+    for k, v in w_off.items():
+        assert torch.allclose(v, w_on[k], atol=1e-7), f"Parameter {k} diverged with validation on"
+
+
+def test_cli_rejects_legacy_ema_decay_flag() -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "alphahive.training.run", "--ema-decay", "0.99"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "--ema-decay-per-iter" in proc.stderr

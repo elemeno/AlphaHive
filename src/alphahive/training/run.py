@@ -67,7 +67,8 @@ def main() -> None:
     default_workers = max(1, min(12, (os.cpu_count() or 4) - 2))
 
     parser = argparse.ArgumentParser(
-        description="Run AlphaHive resumable long-running AlphaZero self-play training"
+        description="Run AlphaHive resumable long-running AlphaZero self-play training",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--iterations",
@@ -161,6 +162,12 @@ def main() -> None:
         type=float,
         default=0.0,
         help="Per-iteration exponential moving average decay for self-play/eval weights (e.g. 0.85-0.95; 0.0 disables)",
+    )
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=None,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--buffer-capacity", type=int, default=50_000, help="Replay buffer max samples (default: 50000)")
@@ -392,6 +399,12 @@ def main() -> None:
         help="Resume from latest_state.pt + replay_buffer.pkl in --checkpoint-dir if present",
     )
     args = parser.parse_args()
+
+    if args.ema_decay is not None:
+        parser.error(
+            "--ema-decay was replaced by --ema-decay-per-iter (per-iteration decay, e.g. 0.90). "
+            "For an old per-step decay d at S steps/iter, use --ema-decay-per-iter (d ** S)."
+        )
 
     if args.wdl_value_head and args.value_discount < 1.0:
         print(
