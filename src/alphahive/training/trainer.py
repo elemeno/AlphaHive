@@ -120,6 +120,8 @@ class IterationMetrics:
     learning_rate: float
     elapsed_seconds: float
     games_per_min: float = 0.0
+    selfplay_games_per_min: float = 0.0
+    train_samples_per_sec: float = 0.0
     selfplay_seconds: float = 0.0
     train_seconds: float = 0.0
     arena_seconds: float = 0.0
@@ -130,6 +132,14 @@ class IterationMetrics:
     policy_samples_generated: int = 0
     policy_samples_consumed: int = 0
     value_samples_consumed: int = 0
+    replay_policy_reads: int = 0
+    replay_value_reads: int = 0
+    replay_policy_weight_sum: float = 0.0
+    distill_policy_reads: int = 0
+    distill_value_reads: int = 0
+    distill_policy_weight_sum: float = 0.0
+    realized_selfplay_policy_ratio: float | None = None
+    realized_selfplay_value_ratio: float | None = None
     best_model_iteration: int = 0
     arena_result: ArenaResult | None = None
     benchmark_result: BenchmarkResult | None = None
@@ -520,10 +530,11 @@ class AlphaZeroTrainer:
         n_buf = batch_size - n_distill
         buf_part = self.buffer.sample(n_buf, rng=self._rng)
         distill_part = self._rng.sample(self._distill_samples, n_distill)
-        # Keep distillation's share of total policy gradient equal to `ratio` even when
-        # replay contains fast-search value-only samples (policy_weight == 0.0).
+        # Keep distillation's share of total policy gradient equal to `ratio` when
+        # replay mixes policy-bearing and value-only samples, while preserving expert
+        # supervision if the sampled replay slice has zero active policy weight.
         replay_pw = sum(float(getattr(s, "policy_weight", 1.0)) for s in buf_part)
-        if replay_pw < n_buf - 1e-6 and ratio < 1.0:
+        if 0.0 < replay_pw < n_buf - 1e-6 and ratio < 1.0:
             target_distill_pw = (replay_pw * ratio / (1.0 - ratio)) / max(1, n_distill)
             scaled_pw = min(1.0, max(0.0, target_distill_pw))
             distill_part = [
@@ -790,7 +801,8 @@ class AlphaZeroTrainer:
             if (self.train_config.arena_games > 0 or self.ema_model is not None)
             else self.model
         )
-        base_seed = self.train_config.seed + self.iteration * 10_000
+        # Advance by 1_000_000 per iter so i * 100 game seeds never overlap up to 10k games/iter
+        base_seed = self.train_config.seed + self.iteration * 1_000_000
         iter_sp_cfg = (
             replace(self.selfplay_config, sparring_prob=0.0)
             if self._sparring_disabled and self.selfplay_config.sparring_prob > 0.0
@@ -910,12 +922,31 @@ class AlphaZeroTrainer:
         )
         policy_samples_consumed = 0
         value_samples_consumed = 0
+        replay_policy_reads = 0
+        replay_value_reads = 0
+        replay_policy_weight_sum = 0.0
+        distill_policy_reads = 0
+        distill_value_reads = 0
+        distill_policy_weight_sum = 0.0
         for _ in range(steps):
-            batch_samples = self._sample_mixed_batch(self.train_config.batch_size)
-            value_samples_consumed += len(batch_samples)
-            policy_samples_consumed += sum(
-                1 for s in batch_samples if float(getattr(s, "policy_weight", 1.0)) > 0.0
+            batch_samples, n_buf, n_distill = self._sample_mixed_batch_with_counts(
+                self.train_config.batch_size
             )
+            value_samples_consumed += len(batch_samples)
+            replay_value_reads += n_buf
+            distill_value_reads += n_distill
+            for s in batch_samples[:n_buf]:
+                pw = float(getattr(s, "policy_weight", 1.0))
+                replay_policy_weight_sum += pw
+                if pw > 0.0:
+                    replay_policy_reads += 1
+                    policy_samples_consumed += 1
+            for s in batch_samples[n_buf:]:
+                pw = float(getattr(s, "policy_weight", 1.0))
+                distill_policy_weight_sum += pw
+                if pw > 0.0:
+                    distill_policy_reads += 1
+                    policy_samples_consumed += 1
             stats = train_step(
                 self.model,
                 self.optimizer,
@@ -1093,6 +1124,14 @@ class AlphaZeroTrainer:
             learning_rate=current_lr,
             elapsed_seconds=round(elapsed, 3),
             games_per_min=round((self.train_config.games_per_iter / max(1e-6, elapsed)) * 60.0, 2),
+            selfplay_games_per_min=round(
+                (self.train_config.games_per_iter / max(1e-6, selfplay_seconds)) * 60.0, 2
+            ),
+            train_samples_per_sec=round(
+                value_samples_consumed / max(1e-6, train_seconds), 1
+            )
+            if value_samples_consumed > 0
+            else 0.0,
             selfplay_seconds=round(selfplay_seconds, 3),
             train_seconds=round(train_seconds, 3),
             arena_seconds=round(arena_seconds, 3),
@@ -1102,6 +1141,22 @@ class AlphaZeroTrainer:
             policy_samples_generated=policy_samples_generated,
             policy_samples_consumed=policy_samples_consumed,
             value_samples_consumed=value_samples_consumed,
+            replay_policy_reads=replay_policy_reads,
+            replay_value_reads=replay_value_reads,
+            replay_policy_weight_sum=round(replay_policy_weight_sum, 3),
+            distill_policy_reads=distill_policy_reads,
+            distill_value_reads=distill_value_reads,
+            distill_policy_weight_sum=round(distill_policy_weight_sum, 3),
+            realized_selfplay_policy_ratio=(
+                round(replay_policy_reads / policy_samples_generated, 3)
+                if policy_samples_generated > 0
+                else None
+            ),
+            realized_selfplay_value_ratio=(
+                round(replay_value_reads / samples_generated, 3)
+                if samples_generated > 0
+                else None
+            ),
             best_model_iteration=self.best_model_iteration,
             arena_result=arena_result,
             benchmark_result=benchmark_result,
@@ -1158,7 +1213,11 @@ class AlphaZeroTrainer:
             )
             self.save_full_state(ckpt_dir, save_buffer=should_save_buf)
             metrics.checkpoint_seconds = round(time.perf_counter() - t_ck0, 3)
-            metrics.elapsed_seconds = round(time.perf_counter() - t0, 3)
+            total_elapsed = time.perf_counter() - t0
+            metrics.elapsed_seconds = round(total_elapsed, 3)
+            metrics.games_per_min = round(
+                (self.train_config.games_per_iter / max(1e-6, total_elapsed)) * 60.0, 2
+            )
             append_metrics_jsonl(ckpt_dir / "metrics.jsonl", metrics_to_dict(metrics))
 
         return metrics

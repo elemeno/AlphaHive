@@ -45,11 +45,12 @@ def _format_iteration_line(m: IterationMetrics) -> str:
             f"val_mse={vr.value_mse:.3f}"
         )
     if m.sp_val_value_loss is not None:
-        gap_str = (
-            f" (gap={m.sp_val_value_loss - m.sp_train_eval_value_loss:+.3f})"
-            if m.sp_train_eval_value_loss is not None
-            else ""
-        )
+        gap_parts: list[str] = []
+        if m.sp_samegen_value_loss is not None:
+            gap_parts.append(f"samegen={m.sp_val_value_loss - m.sp_samegen_value_loss:+.3f}")
+        if m.sp_train_eval_value_loss is not None:
+            gap_parts.append(f"hist={m.sp_val_value_loss - m.sp_train_eval_value_loss:+.3f}")
+        gap_str = f" ({', '.join(gap_parts)})" if gap_parts else ""
         kl_str = f" kl={m.sp_val_policy_kl:.3f}" if m.sp_val_policy_kl is not None else ""
         val_str += f" | sp_val={m.sp_val_value_loss:.3f}{gap_str}{kl_str}"
     return (

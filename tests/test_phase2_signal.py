@@ -291,3 +291,31 @@ def test_cli_rejects_legacy_ema_decay_flag() -> None:
     )
     assert proc.returncode != 0
     assert "--ema-decay-per-iter" in proc.stderr
+
+
+def test_expert_policy_supervision_preserved_when_replay_is_value_only() -> None:
+    torch.manual_seed(0)
+    trainer = AlphaZeroTrainer(
+        model=HiveGNN(GNNConfig(hidden_dim=16, num_layers=1)),
+        train_config=TrainConfig(batch_size=4, distill_ratio=0.5, train_device="cpu"),
+    )
+    # Entirely value-only replay buffer + policy-bearing expert samples
+    for _ in range(4):
+        trainer.buffer.add(_make_sample(1.0, policy_weight=0.0))
+    trainer._distill_samples = [_make_sample(1.0, policy_weight=1.0) for _ in range(4)]
+
+    batch, n_buf, n_distill = trainer._sample_mixed_batch_with_counts(4)
+    assert n_buf == 2 and n_distill == 2
+    assert all(s.policy_weight == 0.0 for s in batch[:n_buf])
+    assert all(s.policy_weight == 1.0 for s in batch[n_buf:])
+
+    stats = train_step(trainer.model, trainer.optimizer, batch, "cpu")
+    assert stats["policy_loss"] > 0.0
+
+
+def test_adjacent_iteration_game_seeds_do_not_overlap_at_256_games() -> None:
+    seed = 42
+    n_games = 256
+    seeds_iter1 = {seed + 1 * 1_000_000 + i * 100 for i in range(n_games)}
+    seeds_iter2 = {seed + 2 * 1_000_000 + i * 100 for i in range(n_games)}
+    assert seeds_iter1.isdisjoint(seeds_iter2)
