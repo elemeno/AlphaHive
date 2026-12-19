@@ -189,6 +189,8 @@ class BotRunner:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._not_started_timers: dict[str, asyncio.Task[None]] = {}
         self._did_connect = False
+        self._completed_game_ids: set[str] = set()
+        self._stop_event: asyncio.Event | None = None
         self._game_log = GameLogRecorder(config.game_log_path)
 
     @property
@@ -205,6 +207,7 @@ class BotRunner:
 
     async def run_once(self, stop_event: asyncio.Event | None = None) -> None:
         """Fetch a fresh JWT, connect, and process messages until disconnect or *stop_event*."""
+        self._stop_event = stop_event
         self._did_connect = False
         self._realtime_paused = False
         self._own_challenges.clear()
@@ -485,6 +488,38 @@ class BotRunner:
                 my_username=self._my_username or "",
                 model_path=self.config.model_path,
             )
+            result_label = parsed.bot_result(self._my_uid)
+            if result_label in ("win", "loss", "draw"):
+                self._completed_game_ids.add(parsed.game_id)
+                if self.config.max_games is not None and self.config.max_games > 0:
+                    logger.info(
+                        "Completed game %s (%s) — %d/%d completed games",
+                        parsed.game_id,
+                        result_label,
+                        len(self._completed_game_ids),
+                        self.config.max_games,
+                    )
+            elif self.config.max_games is not None and self.config.max_games > 0:
+                logger.info(
+                    "Game %s aborted/uncounted (%s) — %d/%d completed games",
+                    parsed.game_id,
+                    result_label,
+                    len(self._completed_game_ids),
+                    self.config.max_games,
+                )
+            if (
+                self.config.max_games is not None
+                and self.config.max_games > 0
+                and len(self._completed_game_ids) >= self.config.max_games
+                and self._session_mgr.active_game_count() == 0
+            ):
+                logger.info(
+                    "Completed %d/%d games; stopping bot cleanly.",
+                    len(self._completed_game_ids),
+                    self.config.max_games,
+                )
+                if self._stop_event is not None:
+                    self._stop_event.set()
             return
 
         self._sync_not_started_timer(bot, parsed)
@@ -615,8 +650,17 @@ class BotRunner:
             logger.exception("Failed to play turn %d in game %s", game.turn, game.game_id)
             self._session_mgr.clear_in_flight(game.game_id, game.turn)
 
+    def _reached_game_limit(self) -> bool:
+        if self.config.max_games is None or self.config.max_games <= 0:
+            return False
+        active = self._session_mgr.active_game_count() if self._session_mgr is not None else 0
+        total_committed = len(self._completed_game_ids) + active + len(self._accepted_challenges)
+        return total_committed >= self.config.max_games
+
     async def _maybe_accept_challenge(self, bot: Any, challenge: dict[str, Any]) -> None:
         if self._my_uid is None or self._session_mgr is None:
+            return
+        if self._reached_game_limit():
             return
         cid = _extract_challenge_id(challenge)
         if cid is None or cid in self._accepted_challenges:
@@ -651,6 +695,8 @@ class BotRunner:
         if not self.config.post_challenge:
             return
         if self._session_mgr is None:
+            return
+        if self._reached_game_limit():
             return
         if self._own_challenges or self._pending_challenge_post:
             return

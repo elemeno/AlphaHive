@@ -131,6 +131,7 @@ class BotConfig:
     max_time_base: int = 3600
     max_time_increment: int | None = None
     max_concurrent_games: int = 2
+    max_games: int | None = None
     post_challenge: bool = False
     challenge_game_type: str = "Base"
     challenge_rated: bool = False

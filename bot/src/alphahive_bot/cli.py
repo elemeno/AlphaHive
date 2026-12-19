@@ -202,6 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum simultaneous active games (default: 2).",
     )
     match_group.add_argument(
+        "--max-games",
+        type=int,
+        default=None,
+        help="Optional total finished games limit; stops accepting/posting and exits cleanly once reached.",
+    )
+    match_group.add_argument(
         "--not-started-timeout",
         type=float,
         default=300.0,
@@ -337,6 +343,7 @@ def _build_config(args: argparse.Namespace) -> BotConfig:
         max_time_base=args.max_time_base,
         max_time_increment=args.max_time_increment,
         max_concurrent_games=args.max_concurrent_games,
+        max_games=args.max_games,
         post_challenge=args.post_challenge,
         challenge_game_type=args.challenge_game_type,
         challenge_rated=args.challenge_rated,
