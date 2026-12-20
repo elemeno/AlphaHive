@@ -205,4 +205,112 @@ def test_opponent_rating_band_filtering_and_open_challenge_payload(tmp_path: Pat
     assert ChallengePolicy.should_accept(_ch(2050), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is True
     assert ChallengePolicy.should_accept(_ch(1750), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
     assert ChallengePolicy.should_accept(_ch(2500), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
-    assert ChallengePolicy.should_accept(_ch(None), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
+    # hivegame.com omits challenger.rating on public Challenge payloads; accept when absent.
+    assert ChallengePolicy.should_accept(_ch(None), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is True
+
+
+def test_concurrent_time_cap_prevents_lock_starvation(tmp_path: Path) -> None:
+    import asyncio
+    from alphahive.nn.model import GNNConfig, HiveGNN
+    from alphahive_bot.config import BotConfig
+    from alphahive_bot.game_session import GameSessionManager, ParsedGame, parse_game_payload
+    from alphahive_bot.model_engine import AlphaHiveEngine, MoveStats
+    from alphahive_bot.runner import BotRunner
+
+    model = HiveGNN(GNNConfig(hidden_dim=16, num_layers=1, use_global_attention=False))
+    engine = AlphaHiveEngine(model=model, device="cpu", max_move_time_s=35.0)
+
+    # Without override, 5/6 Queen surround in rapid gets a large budget (>20s).
+    uncapped = engine.compute_time_budget_s(
+        time_left_s=1000.0, increment_s=20.0, time_mode="RealTime", ply=40, max_queen_surround=5
+    )
+    assert uncapped is not None and uncapped > 20.0
+
+    # With max_time_override_s, budget is strictly clamped even in 5/6 Queen races.
+    capped = engine.compute_time_budget_s(
+        time_left_s=1000.0,
+        increment_s=20.0,
+        time_mode="RealTime",
+        ply=40,
+        max_queen_surround=5,
+        max_time_override_s=7.0,
+    )
+    assert capped == pytest.approx(7.0)
+
+    cfg = BotConfig(
+        model_path=tmp_path / "m.pt",
+        email="b@example.com",
+        password="pw",
+        game_types=("MLP",),
+    )
+
+    class _StubEngine:
+        def __init__(self) -> None:
+            self.seen_time_left: list[float | None] = []
+
+        def choose_move(self, state, *, time_left_s=None, increment_s=None, time_mode="RealTime"):
+            self.seen_time_left.append(time_left_s)
+            act = state.legal_actions()[0]
+            return act, MoveStats(action=act, simulations=1, elapsed_s=0.01, q_value=0.0, top_moves=[])
+
+    stub = _StubEngine()
+    runner = BotRunner(cfg, stub)
+    runner._my_uid = "me"
+    runner._session_mgr = GameSessionManager("me", allowed_game_types=("MLP",))
+
+    def _make_game(gid: str, tl: float, base: int, finished: bool = False) -> ParsedGame:
+        return parse_game_payload(
+            {
+                "game_id": gid,
+                "game_type": "MLP",
+                "tournament_queen_rule": True,
+                "rated": True,
+                "time_mode": "RealTime",
+                "time_base": base,
+                "time_increment": 2,
+                "white_player": {"uid": "me", "username": "AlphaHive"},
+                "black_player": {"uid": "opp", "username": "Antsy"},
+                "white_rating": 1950.0,
+                "black_rating": 2400.0,
+                "turn": 0,
+                "current_player_id": "me",
+                "history": [],
+                "game_status": {"Finished": {"Winner": "Black"}} if finished else "InProgress",
+                "finished": finished,
+                "conclusion": "Timeout" if finished else None,
+                "white_time_left": tl,
+                "black_time_left": float(base),
+            }
+        )
+
+    rapid = _make_game("rapid1", tl=1000.0, base=1200)
+    runner._session_mgr.update_game(rapid)
+    # Single active game -> no concurrent cap.
+    assert runner._compute_concurrent_time_cap_s(rapid) is None
+
+    blitz = _make_game("blitz1", tl=28.0, base=60)
+    runner._session_mgr.update_game(blitz)
+    # Concurrent 60+2 blitz game with 28s left caps rapid search to 28 * 0.25 = 7.0s.
+    assert runner._compute_concurrent_time_cap_s(rapid) == pytest.approx(7.0)
+
+    blitz_low = _make_game("blitz1", tl=10.0, base=60)
+    runner._session_mgr.update_game(blitz_low)
+    assert runner._compute_concurrent_time_cap_s(rapid) == pytest.approx(2.5)
+
+    # _play_turn skips thinking/sending if the game finished while waiting on _search_lock.
+    class _FakeBot:
+        def __init__(self) -> None:
+            self.played: list[tuple[str, str, int]] = []
+
+        async def play(self, game_id: str, move: str, *, turn: int) -> None:
+            self.played.append((game_id, move, turn))
+
+    async def _run_skip_finished() -> None:
+        fake_bot = _FakeBot()
+        finished_blitz = _make_game("blitz1", tl=0.0, base=60, finished=True)
+        runner._session_mgr.update_game(finished_blitz)
+        await runner._play_turn(fake_bot, blitz_low)
+        assert fake_bot.played == []
+        assert stub.seen_time_left == []
+
+    asyncio.run(_run_skip_finished())

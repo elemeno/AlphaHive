@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any, Callable
 
 from alphahive_bot.client import HiveBot, HiveError, fetch_token
@@ -107,12 +108,15 @@ class ChallengePolicy:
                 else None
             )
             if raw_rating is None:
-                return False
-            opp_rating = float(raw_rating)
-            if config.min_opponent_rating is not None and opp_rating < config.min_opponent_rating:
-                return False
-            if config.max_opponent_rating is not None and opp_rating > config.max_opponent_rating:
-                return False
+                raw_rating = challenge.get("challenger_rating")
+            # hivegame.com omits challenger ratings from public Challenge payloads;
+            # only enforce rating bounds when a rating is actually provided.
+            if raw_rating is not None:
+                opp_rating = float(raw_rating)
+                if config.min_opponent_rating is not None and opp_rating < config.min_opponent_rating:
+                    return False
+                if config.max_opponent_rating is not None and opp_rating > config.max_opponent_rating:
+                    return False
 
         return True
 
@@ -612,12 +616,43 @@ class BotRunner:
             if self._not_started_timers.get(game_id) is asyncio.current_task():
                 self._not_started_timers.pop(game_id, None)
 
-    def _think(self, game: ParsedGame) -> tuple[str, MoveStats]:
+    def _compute_concurrent_time_cap_s(self, game: ParsedGame) -> float | None:
+        """Cap search time so a slow game cannot starve other active RealTime games waiting on ``_search_lock``."""
+        if self._session_mgr is None or self._my_uid is None:
+            return None
+        min_cap: float | None = None
+        for other_id, other in self._session_mgr.active_games.items():
+            if other_id == game.game_id or other.finished or other.time_mode != "RealTime":
+                continue
+            other_tl = other.my_time_left_s(self._my_uid)
+            if other_tl is None:
+                if other.time_base is None:
+                    continue
+                other_tl = float(other.time_base)
+            # Reserve at least 5s (or 75-80% of clock) for the other active game since its
+            # opponent may reply immediately while we hold the shared search lock.
+            if other_tl > 5.5:
+                cap = max(0.5, min(other_tl * 0.25, other_tl - 5.0))
+            else:
+                cap = max(0.5, other_tl * 0.20)
+            if min_cap is None or cap < min_cap:
+                min_cap = cap
+        return min_cap
+
+    def _think(
+        self,
+        game: ParsedGame,
+        *,
+        waited_s: float = 0.0,
+        max_time_override_s: float | None = None,
+    ) -> tuple[str, MoveStats]:
         if self._my_uid is None:
             raise RuntimeError("BotRunner is not authenticated")
         game_cfg = build_game_config(game)
         tracker = replay_history(game.history, config=game_cfg)
         time_left_s = game.my_time_left_s(self._my_uid)
+        if time_left_s is not None and game.time_mode == "RealTime" and waited_s > 0.0:
+            time_left_s = max(0.25, time_left_s - waited_s)
         increment_s = float(game.time_increment) if game.time_increment is not None else None
         if isinstance(self.engine, AlphaHiveEngine):
             action, stats = self.engine.choose_move(
@@ -627,6 +662,7 @@ class BotRunner:
                 time_mode=game.time_mode,
                 game_id=game.game_id,
                 last_opponent_action=tracker.last_action,
+                max_time_override_s=max_time_override_s,
             )
         else:
             action, stats = self.engine.choose_move(
@@ -640,13 +676,41 @@ class BotRunner:
 
     async def _play_turn(self, bot: Any, game: ParsedGame) -> None:
         assert self._session_mgr is not None
+        queued_at = time.monotonic()
         try:
             async with self._search_lock:
-                uhp_move, stats = await asyncio.to_thread(self._think, game)
+                current = self._session_mgr.active_games.get(game.game_id)
+                if current is None or current.finished or current.turn != game.turn:
+                    logger.debug(
+                        "Skipping stale/finished turn %d in game %s after lock wait",
+                        game.turn,
+                        game.game_id,
+                    )
+                    self._session_mgr.clear_in_flight(game.game_id, game.turn)
+                    return
+                waited_s = max(0.0, time.monotonic() - queued_at)
+                concurrent_cap_s = self._compute_concurrent_time_cap_s(current)
+                uhp_move, stats = await asyncio.to_thread(
+                    self._think,
+                    current,
+                    waited_s=waited_s,
+                    max_time_override_s=concurrent_cap_s,
+                )
+            cur_after = self._session_mgr.active_games.get(game.game_id)
+            if cur_after is None or cur_after.finished or cur_after.turn != game.turn:
+                logger.debug(
+                    "Skipping send for finished/stale turn %d in game %s",
+                    game.turn,
+                    game.game_id,
+                )
+                self._session_mgr.clear_in_flight(game.game_id, game.turn)
+                return
             await bot.play(game.game_id, uhp_move, turn=game.turn)
             self._session_mgr.mark_submitted(game.game_id, game.turn)
             my_color = game.my_color(self._my_uid or "")
             my_tl = game.my_time_left_s(self._my_uid or "")
+            if my_tl is not None and game.time_mode == "RealTime" and waited_s > 0.0:
+                my_tl = max(0.0, my_tl - waited_s)
             opp_tl = (
                 game.black_time_left_s
                 if my_color == "White"

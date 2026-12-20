@@ -505,6 +505,7 @@ class AlphaHiveEngine:
         time_mode: str = "RealTime",
         ply: int = 0,
         max_queen_surround: int = 0,
+        max_time_override_s: float | None = None,
     ) -> float | None:
         """Compute wall-clock think budget in seconds for RealTime games, or ``None`` for fixed-sim mode."""
         if not self.use_clock_management or time_mode != "RealTime" or time_left_s is None:
@@ -530,6 +531,8 @@ class AlphaHiveEngine:
 
         safe_cap_s = rem * 0.25 if rem < 8.0 else max(0.5, rem - _SAFETY_RESERVE_S)
         budget = min(base_s, safe_cap_s, self.max_move_time_s * cap_mult)
+        if max_time_override_s is not None:
+            budget = min(budget, max(0.25, float(max_time_override_s)))
         return max(0.25, budget)
 
     def compute_sim_budget(
@@ -1005,6 +1008,7 @@ class AlphaHiveEngine:
         time_mode: str = "RealTime",
         game_id: str | None = None,
         last_opponent_action: Action | None = None,
+        max_time_override_s: float | None = None,
     ) -> tuple[Action, MoveStats]:
         """Run deterministic MCTS with tactical Mate-in-1 guard, subtree reuse, and endgame clock boost."""
         start = time.perf_counter()
@@ -1100,6 +1104,7 @@ class AlphaHiveEngine:
             time_mode=time_mode,
             ply=state.ply,
             max_queen_surround=max_q_nbs,
+            max_time_override_s=max_time_override_s,
         )
 
         # If safe_set filtered out blunders, zero their priors on root (keeping all legal_actions
@@ -1168,8 +1173,11 @@ class AlphaHiveEngine:
             and state.ply >= max(4, self.opening_temp_plies)
             and len(root.children) > 1
             and (time_left_s is None or time_left_s >= 15.0)
+            and (max_time_override_s is None or max_time_override_s >= 2.0)
         ):
             ab_cap = min(self.ab_time_cap_s, 0.55) if (time_left_s is not None and time_left_s < 40.0) else self.ab_time_cap_s
+            if max_time_override_s is not None:
+                ab_cap = min(ab_cap, max(0.15, max_time_override_s * 0.25))
             action = self._ab_verify_candidates(
                 state,
                 root,
@@ -1180,7 +1188,11 @@ class AlphaHiveEngine:
             )
 
         # 5. Post-MCTS Avoid-Mate-in-2 verification when our Queen is threatened (>=4 neighbors).
-        if my_q_nbs >= 4 and len(root.children) > 1:
+        if (
+            my_q_nbs >= 4
+            and len(root.children) > 1
+            and (time_left_s is None or time_left_s >= 2.5)
+        ):
             me = state.current_player
             ranked_candidates = sorted(
                 (
@@ -1193,6 +1205,8 @@ class AlphaHiveEngine:
             )
             rank_by_action = {act: idx for idx, (act, _) in enumerate(ranked_candidates, 1)}
             mate2_cap = 0.45 if (time_left_s is not None and time_left_s < 20.0) else 0.90
+            if max_time_override_s is not None:
+                mate2_cap = min(mate2_cap, max(0.15, max_time_override_s * 0.25))
             mate2_deadline = time.perf_counter() + mate2_cap
 
             # Check our currently selected action first; if verified safe, skip defensive expansion.
