@@ -61,6 +61,8 @@ class GameLogRecorder:
         }
         if stats.shortcut is not None:
             entry["shortcut"] = stats.shortcut
+        if stats.decision_trace is not None:
+            entry["decision_trace"] = stats.decision_trace
         if my_time_left_s is not None:
             entry["my_time_left_s"] = round(float(my_time_left_s), 2)
         if opp_time_left_s is not None:

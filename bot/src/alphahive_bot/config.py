@@ -132,6 +132,8 @@ class BotConfig:
     max_time_increment: int | None = None
     min_opponent_rating: int | None = None
     max_opponent_rating: int | None = None
+    missing_rating_policy: str = "allow"
+    max_games_per_opponent: int | None = None
     max_concurrent_games: int = 2
     max_games: int | None = None
     post_challenge: bool = False

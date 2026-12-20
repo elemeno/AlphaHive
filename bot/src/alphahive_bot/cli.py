@@ -208,6 +208,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum challenger rating to accept and band_upper for posted challenges.",
     )
     match_group.add_argument(
+        "--missing-rating-policy",
+        choices=("allow", "reject"),
+        default="allow",
+        help="How to handle challenges without a challenger rating when rating bounds are set (default: allow).",
+    )
+    match_group.add_argument(
+        "--max-games-per-opponent",
+        type=int,
+        default=None,
+        help="Optional cap on completed+active games against any single opponent username in this session.",
+    )
+    match_group.add_argument(
         "--max-concurrent-games",
         type=int,
         default=2,
@@ -356,6 +368,8 @@ def _build_config(args: argparse.Namespace) -> BotConfig:
         max_time_increment=args.max_time_increment,
         min_opponent_rating=args.min_opponent_rating,
         max_opponent_rating=args.max_opponent_rating,
+        missing_rating_policy=args.missing_rating_policy,
+        max_games_per_opponent=args.max_games_per_opponent,
         max_concurrent_games=args.max_concurrent_games,
         max_games=args.max_games,
         post_challenge=args.post_challenge,

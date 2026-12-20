@@ -1,4 +1,4 @@
-"""Regression tests for tactical defensive candidate expansion (Dec 19 verified cases)."""
+"""Regression tests for tactical defensive verification (Dec 19 + Dec 20 verified cases)."""
 
 from __future__ import annotations
 
@@ -9,15 +9,108 @@ from pathlib import Path
 import pytest
 
 from alphahive.core.state import GameState
-from alphahive.core.types import Action, GameConfig
+from alphahive.core.types import Action, Color, GameConfig, GameResult
 from alphahive_bot.model_engine import (
+    INCOMPLETE,
+    PROVEN_LOSS,
+    TIMEOUT,
+    VERIFIED_SAFE,
     AlphaHiveEngine,
+    Mate2CheckResult,
     _check_opponent_mate_in_2,
+    _forcing_attack_actions,
+    _is_win_for,
     _tactical_defensive_actions,
 )
 from alphahive_bot.uhp import replay_history
 
-_FIXTURE_PATH = Path(__file__).parent / "fixtures" / "defences_dec19.json"
+_FIXTURE_DEC19 = Path(__file__).parent / "fixtures" / "defences_dec19.json"
+_FIXTURE_DEC20 = Path(__file__).parent / "fixtures" / "defences_dec20.json"
+
+
+def _reference_opp_has_mate_in_1(state: GameState, opp: Color) -> bool:
+    """Slow, pruning-free reference check: does ``opp`` (to move) have any legal immediate win?"""
+    if state.is_terminal:
+        return _is_win_for(state.result(), opp)
+    for act in state.legal_actions():
+        nxt = state.clone()
+        nxt.apply_action(act, validate=False)
+        if _is_win_for(nxt.result(), opp):
+            return True
+    return False
+
+
+def _reference_survives_two_opponent_turns(state: GameState, action: Action, me: Color) -> bool:
+    """Slow, pruning-free reference verifier independent of all production heuristics.
+
+    Returns True iff after ``action``, for EVERY legal opponent reply ``opp_1``, either ``s2`` is
+    a non-loss terminal state or ``me`` has at least one legal defense that wins, draws, or leaves
+    ``opp`` with no immediate winning reply.
+    """
+    opp = me.opponent
+    s1 = state.clone()
+    s1.apply_action(action, validate=False)
+    if s1.is_terminal:
+        return not _is_win_for(s1.result(), opp)
+
+    for opp_1 in s1.legal_actions():
+        s2 = s1.clone()
+        s2.apply_action(opp_1, validate=False)
+        if s2.is_terminal:
+            if _is_win_for(s2.result(), opp):
+                return False
+            continue
+        s2_legal = s2.legal_actions()
+        if not s2_legal:
+            continue
+        found_defense = False
+        for my_reply in s2_legal:
+            s3 = s2.clone()
+            s3.apply_action(my_reply, validate=False)
+            if s3.is_terminal:
+                if not _is_win_for(s3.result(), opp):
+                    found_defense = True
+                    break
+                continue
+            if not _reference_opp_has_mate_in_1(s3, opp):
+                found_defense = True
+                break
+        if not found_defense:
+            return False
+    return True
+
+
+def _load_all_cases() -> list[dict]:
+    cases: list[dict] = []
+    for path in (_FIXTURE_DEC19, _FIXTURE_DEC20):
+        cases.extend(json.loads(path.read_text(encoding="utf-8")))
+    return cases
+
+
+def _replay_case(case: dict):
+    cfg = GameConfig.from_expansions(
+        "mlp" if case["game_type"].upper() in ("MLP", "BASE+MLP") else "",
+        tournament_rule_no_first_turn_queen=bool(case["tournament_queen_rule"]),
+    )
+    return replay_history(case["history_before_decision"], config=cfg)
+
+
+def _find_action_by_uhp_or_str(tracker, legal: list[Action], uhp: str | None, act_str: str | None) -> Action | None:
+    if act_str is not None:
+        for act in legal:
+            if str(act) == act_str:
+                return act
+    if uhp is not None:
+        try:
+            parsed = tracker.parse_move(uhp)
+            if parsed in legal:
+                return parsed
+        except Exception:
+            pass
+        for act in legal:
+            if tracker.format_action(act) == uhp:
+                return act
+    return None
 
 
 class _BiasedBlunderEvaluator:
@@ -43,34 +136,39 @@ class _BiasedBlunderEvaluator:
         return [self.evaluate(s, acts) for s, acts in zip(states, legal_actions_list)]
 
 
-def _load_cases() -> list[dict]:
-    return json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
-
-
-@pytest.mark.parametrize("case", _load_cases(), ids=lambda c: c["game_id"])
-def test_defensive_search_survives_verified_dec19_cases(case: dict) -> None:
-    cfg = GameConfig.from_expansions(
-        "mlp" if case["game_type"].upper() in ("MLP", "BASE+MLP") else "",
-        tournament_rule_no_first_turn_queen=bool(case["tournament_queen_rule"]),
-    )
-    tracker = replay_history(case["history_before_decision"], config=cfg)
+@pytest.mark.parametrize("case", _load_all_cases(), ids=lambda c: c["game_id"])
+def test_defensive_search_survives_all_six_verified_cases(case: dict) -> None:
+    tracker = _replay_case(case)
     state = tracker.state
     me = state.current_player
     legal = state.legal_actions()
 
-    # Confirm tactical defensive generator includes the verified alternative
-    escapes, other = _tactical_defensive_actions(state, legal, me)
-    tactical_strs = {str(a) for a in escapes + other}
-    assert case["alternative_action"] in tactical_strs
-
-    # Find the played losing move (from played_line[0]) to bias MCTS toward the blunder
+    # Locate the played losing move and recorded surviving alternative.
     played_tok = case["played_line"][0]
-    played_str = f"{played_tok[0]} {played_tok[1]}".strip() if isinstance(played_tok, list) else str(played_tok)
-    blunder_act: Action | None = None
-    for act in legal:
-        if tracker.format_action(act) == played_str:
-            blunder_act = act
-            break
+    played_uhp = f"{played_tok[0]} {played_tok[1]}".strip() if isinstance(played_tok, list) else str(played_tok)
+    cfg = GameConfig.from_expansions(
+        "mlp" if case["game_type"].upper() in ("MLP", "BASE+MLP") else "",
+        tournament_rule_no_first_turn_queen=bool(case["tournament_queen_rule"]),
+    )
+    blunder_act = replay_history(case["history_before_decision"] + [played_tok], config=cfg).last_action
+    alt_act = _find_action_by_uhp_or_str(
+        tracker, legal, case.get("alternative_uhp"), case.get("alternative_action")
+    )
+    assert blunder_act is not None and blunder_act in legal, f"{case['game_id']}: could not locate played move {played_uhp}"
+    assert alt_act is not None, f"{case['game_id']}: could not locate alternative {case.get('alternative_action')}"
+
+    # Production verifier must reject the played move and verify the recorded alternative.
+    blunder_res = _check_opponent_mate_in_2(state, blunder_act, me, deadline=time.perf_counter() + 10.0)
+    assert isinstance(blunder_res, Mate2CheckResult)
+    assert blunder_res.status == PROVEN_LOSS, f"{case['game_id']}: false safe on played move: {blunder_res}"
+
+    alt_res = _check_opponent_mate_in_2(state, alt_act, me, deadline=time.perf_counter() + 10.0)
+    assert alt_res.status == VERIFIED_SAFE, f"{case['game_id']}: alternative not verified safe: {alt_res}"
+    assert alt_res.checked_replies == alt_res.total_replies or alt_res.checked_replies == 0
+
+    # Independent slow reference verifier must agree on both played move and alternative.
+    assert _reference_survives_two_opponent_turns(state, blunder_act, me) is False
+    assert _reference_survives_two_opponent_turns(state, alt_act, me) is True
 
     from alphahive.nn.model import GNNConfig, HiveGNN
 
@@ -89,14 +187,113 @@ def test_defensive_search_survives_verified_dec19_cases(case: dict) -> None:
     engine.evaluator = ev
     engine.mcts.evaluator = ev
 
-    chosen, _stats = engine.choose_move(state, game_id=case["game_id"])
+    chosen, stats = engine.choose_move(state, game_id=case["game_id"])
     assert chosen in legal
+    assert stats.decision_trace is not None
+    assert stats.decision_trace["final_move"] == str(chosen)
 
-    # Chosen move must survive all forcing opponent replies for 2 turns
-    status, refutation = _check_opponent_mate_in_2(
-        state, chosen, me, deadline=time.perf_counter() + 5.0
+    # Chosen move must pass BOTH production verifier and pruning-free reference verifier.
+    chosen_res = _check_opponent_mate_in_2(state, chosen, me, deadline=time.perf_counter() + 10.0)
+    assert chosen_res.status == VERIFIED_SAFE, f"{case['game_id']}: chose {chosen}, res={chosen_res}"
+    assert _reference_survives_two_opponent_turns(state, chosen, me) is True
+
+
+def test_empty_preferred_list_and_incomplete_and_timeout_statuses() -> None:
+    """Regression for 24RRpZ5Nsmn2 ply 47 where _forcing_attack_actions is empty (0/70 replies)."""
+    dec20 = json.loads(_FIXTURE_DEC20.read_text(encoding="utf-8"))
+    case = next(c for c in dec20 if c["game_id"] == "24RRpZ5Nsmn2")
+    tracker = _replay_case(case)
+    state = tracker.state
+    me = state.current_player
+    legal = state.legal_actions()
+
+    blunder_act = _find_action_by_uhp_or_str(tracker, legal, "bL wP-", None)
+    assert blunder_act is not None
+
+    # Confirm the preferred forcing-action list is indeed empty after bL wP-.
+    s1 = state.clone()
+    s1.apply_action(blunder_act, validate=False)
+    assert _forcing_attack_actions(s1, s1.legal_actions(), me) == []
+
+    # Selective mode (complete=False) MUST return INCOMPLETE, never VERIFIED_SAFE!
+    sel_res = _check_opponent_mate_in_2(
+        state, blunder_act, me, deadline=time.perf_counter() + 5.0, complete=False
     )
-    assert status == "verified_safe", f"{case['game_id']}: chose {chosen}, status={status}, ref={refutation}"
+    assert sel_res.status == INCOMPLETE
+    assert sel_res.checked_replies == 0
+    assert sel_res.total_replies > 0
+
+    # Complete mode (default) checks remaining legal replies and proves the non-local Queen-move refutation.
+    full_res = _check_opponent_mate_in_2(
+        state, blunder_act, me, deadline=time.perf_counter() + 5.0, complete=True
+    )
+    assert full_res.status == PROVEN_LOSS
+    assert full_res.refutation is not None
+
+    # Expired deadline returns TIMEOUT immediately.
+    to_res = _check_opponent_mate_in_2(
+        state, blunder_act, me, deadline=time.perf_counter() - 0.001, complete=True
+    )
+    assert to_res.status == TIMEOUT
+
+
+def test_repetition_draw_retained_when_alternative_is_unverified(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repetition avoidance must NOT abandon a guaranteed draw for a TIMEOUT/INCOMPLETE alternative."""
+    from alphahive.nn.model import GNNConfig, HiveGNN
+    import alphahive_bot.model_engine as me_mod
+
+    dec20 = json.loads(_FIXTURE_DEC20.read_text(encoding="utf-8"))
+    case = next(c for c in dec20 if c["game_id"] == "24RRpZ5Nsmn2")
+    tracker = _replay_case(case)
+    state = tracker.state
+    legal = state.legal_actions()
+    alt_act = _find_action_by_uhp_or_str(
+        tracker, legal, case["alternative_uhp"], case["alternative_action"]
+    )
+    assert alt_act is not None
+
+    # Force MCTS to pick alt_act with high Q (+0.5) and pretend alt_act triggers a repetition draw.
+    class _HighQEval:
+        def evaluate(self, s, acts):
+            if not acts:
+                return {}, 0.0
+            if alt_act in acts and len(acts) > 1:
+                rest = 0.05 / (len(acts) - 1)
+                return {a: (0.95 if a == alt_act else rest) for a in acts}, 0.5
+            return {a: 1.0 / len(acts) for a in acts}, 0.5
+
+        def evaluate_batch(self, states, acts_list):
+            return [self.evaluate(s, acts) for s, acts in zip(states, acts_list)]
+
+    engine = AlphaHiveEngine(
+        model=HiveGNN(GNNConfig(hidden_dim=16, num_layers=1)),
+        sims=10,
+        min_sims=10,
+        max_sims=10,
+        use_clock_management=False,
+        opening_temperature=0.0,
+        opening_temp_plies=0,
+        use_ab_verify=False,
+        device="cpu",
+    )
+    ev = _HighQEval()
+    engine.evaluator = ev
+    engine.mcts.evaluator = ev
+
+    monkeypatch.setattr(me_mod, "_causes_repetition_draw", lambda _s, a: a == alt_act)
+    orig_check = me_mod._check_opponent_mate_in_2
+
+    def _timeout_on_non_alt(s, a, color, *, deadline, killer_reply=None, complete=True):
+        if a == alt_act:
+            return orig_check(s, a, color, deadline=deadline, killer_reply=killer_reply, complete=complete)
+        return Mate2CheckResult(status=TIMEOUT, total_replies=50, checked_replies=1)
+
+    monkeypatch.setattr(me_mod, "_check_opponent_mate_in_2", _timeout_on_non_alt)
+    chosen, stats = engine.choose_move(state, game_id="rep_test")
+    # Must retain the guaranteed repetition draw (alt_act) rather than switching to an unverified move.
+    assert chosen == alt_act
+    assert stats.decision_trace is not None
+    assert stats.decision_trace["selected_source"] != "repetition_avoid"
 
 
 def test_checkpoint_provenance_and_game_log_metadata(tmp_path: Path) -> None:
@@ -205,8 +402,28 @@ def test_opponent_rating_band_filtering_and_open_challenge_payload(tmp_path: Pat
     assert ChallengePolicy.should_accept(_ch(2050), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is True
     assert ChallengePolicy.should_accept(_ch(1750), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
     assert ChallengePolicy.should_accept(_ch(2500), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
-    # hivegame.com omits challenger.rating on public Challenge payloads; accept when absent.
+    # Default missing_rating_policy="allow" accepts when challenger.rating is absent.
     assert ChallengePolicy.should_accept(_ch(None), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is True
+
+    # Explicit missing_rating_policy="reject" rejects missing ratings, and max_games_per_opponent caps repeats.
+    strict_cfg = BotConfig(
+        model_path=tmp_path / "m.pt",
+        email="b@example.com",
+        password="pw",
+        game_types=("MLP",),
+        accept_public=True,
+        min_opponent_rating=1900,
+        max_opponent_rating=2250,
+        missing_rating_policy="reject",
+        max_games_per_opponent=2,
+    )
+    assert ChallengePolicy.should_accept(_ch(None), my_uid="me", active_games=0, realtime_paused=False, config=strict_cfg) is False
+    assert ChallengePolicy.should_accept(
+        _ch(2050), my_uid="me", active_games=0, realtime_paused=False, config=strict_cfg, opponent_game_counts={"peer": 1}
+    ) is True
+    assert ChallengePolicy.should_accept(
+        _ch(2050), my_uid="me", active_games=0, realtime_paused=False, config=strict_cfg, opponent_game_counts={"peer": 2}
+    ) is False
 
 
 def test_concurrent_time_cap_prevents_lock_starvation(tmp_path: Path) -> None:

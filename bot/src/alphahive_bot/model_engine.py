@@ -33,6 +33,25 @@ _DEFAULT_MAX_MOVE_TIME_S = 35.0
 _MAX_CACHED_TREES = 16
 
 
+VERIFIED_SAFE = "verified_safe"
+PROVEN_LOSS = "proven_loss"
+INCOMPLETE = "incomplete"
+TIMEOUT = "timeout"
+
+
+@dataclass(frozen=True)
+class Mate2CheckResult:
+    """Structured outcome of two-turn defensive verification."""
+
+    status: str
+    refutation: Action | None = None
+    total_replies: int = 0
+    checked_replies: int = 0
+    defenses_examined: int = 0
+    elapsed_ms: float = 0.0
+    terminal_draw: bool = False
+
+
 def _queen_surround_counts(state: GameState) -> tuple[int, int]:
     """Return ``(my_queen_occupied_neighbors, opp_queen_occupied_neighbors)``."""
     me = state.current_player
@@ -64,48 +83,64 @@ def _causes_repetition_draw(state: GameState, action: Action) -> bool:
     return nxt.position_counts.get(nxt.zobrist_hash(), 0) >= 3
 
 
-def _allows_opponent_mate_in_1(state: GameState, action: Action, me: Color) -> bool:
-    """Return True if playing ``action`` lets the opponent win immediately on the next ply."""
+def _check_opponent_mate_in_1(
+    state: GameState,
+    action: Action,
+    me: Color,
+    *,
+    deadline: float | None = None,
+) -> str:
+    """Check if playing ``action`` lets the opponent win immediately on the next ply.
+
+    Returns ``"loss"``, ``"safe"``, or ``"timeout"``.
+    Terminal draws and wins for ``me`` are classified explicitly as ``"safe"``.
+    """
+    if deadline is not None and time.perf_counter() >= deadline:
+        return TIMEOUT
     nxt = state.clone()
     nxt.apply_action(action, validate=False)
     if nxt.is_terminal:
-        return _is_win_for(nxt.result(), me.opponent)
+        res = nxt.result()
+        return "loss" if _is_win_for(res, me.opponent) else "safe"
 
     my_q_coord = nxt.queen_coords[me]
     if my_q_coord is None:
-        return False
+        return "safe"
     q_node = nxt.graph.nodes[my_q_coord]
     empty_nbs = [nb.coord for nb in q_node.neighbors if nb is not None and nb.is_empty]
+    critical_target = empty_nbs[0] if len(empty_nbs) == 1 else None
+    has_single_liberty = len(empty_nbs) <= 1
 
-    # Opponent can only win in 1 ply if our Queen has <= 1 liberty left (or is Pillbug-warped).
-    if len(empty_nbs) > 1:
-        return False
-
-    critical_target = empty_nbs[0] if empty_nbs else None
     opp = me.opponent
     for opp_act in nxt.legal_actions():
-        if opp_act.target == critical_target or opp_act.source == my_q_coord:
+        if deadline is not None and time.perf_counter() >= deadline:
+            return TIMEOUT
+        # Either filling the last liberty around our Queen OR warping our Queen into a 6-neighbor hex.
+        if (has_single_liberty and opp_act.target == critical_target) or opp_act.source == my_q_coord:
             after_opp = nxt.clone()
             after_opp.apply_action(opp_act, validate=False)
             if _is_win_for(after_opp.result(), opp):
-                return True
-    return False
+                return "loss"
+    return "safe"
+
+
+def _allows_opponent_mate_in_1(state: GameState, action: Action, me: Color) -> bool:
+    """Return True if playing ``action`` lets the opponent win immediately on the next ply."""
+    return _check_opponent_mate_in_1(state, action, me) == "loss"
 
 
 def _find_immediate_win(state: GameState, legal_actions: list[Action]) -> Action | None:
     """Return a legal action that wins immediately (Mate-in-1), or ``None``."""
     me = state.current_player
-    _, opp_q_nbs = _queen_surround_counts(state)
-    if opp_q_nbs < 5:
-        return None
     opp_q_coord = state.queen_coords[me.opponent]
     if opp_q_coord is None:
         return None
     q_node = state.graph.nodes[opp_q_coord]
     empty_nbs = {nb.coord for nb in q_node.neighbors if nb is not None and nb.is_empty}
+    can_fill_last_liberty = len(empty_nbs) <= 1
 
     for act in legal_actions:
-        if act.target in empty_nbs or act.source == opp_q_coord:
+        if (can_fill_last_liberty and act.target in empty_nbs) or act.source == opp_q_coord:
             nxt = state.clone()
             nxt.apply_action(act, validate=False)
             if _is_win_for(nxt.result(), me):
@@ -270,6 +305,83 @@ def _tactical_defensive_actions(
     return tier0, tier1 + tier2
 
 
+def _order_opponent_replies(
+    state: GameState,
+    opp_legal: list[Action],
+    victim: Color,
+    *,
+    killer_reply: Action | None = None,
+    complete: bool = True,
+) -> list[Action]:
+    """Order opponent replies: killer refutation first (if legal), then forcing attacks, then all remaining legal moves."""
+    seen: set[Action] = set()
+    ordered: list[Action] = []
+
+    if killer_reply is not None and killer_reply in opp_legal:
+        ordered.append(killer_reply)
+        seen.add(killer_reply)
+
+    for act in _forcing_attack_actions(state, opp_legal, victim):
+        if act not in seen:
+            ordered.append(act)
+            seen.add(act)
+
+    if complete:
+        for act in opp_legal:
+            if act not in seen:
+                ordered.append(act)
+                seen.add(act)
+
+    return ordered
+
+
+def _is_post_move_dangerous(
+    state: GameState,
+    action: Action,
+    me: Color,
+    pre_my_q_nbs: int,
+) -> bool:
+    """Return True if our Queen is threatened before or immediately after ``action``."""
+    if pre_my_q_nbs >= 4:
+        return True
+    s1 = state.clone()
+    s1.apply_action(action, validate=False)
+    if s1.is_terminal:
+        return _is_win_for(s1.result(), me.opponent)
+    # In s1 opponent is to move, so _queen_surround_counts returns (opp_q_nbs, my_q_nbs).
+    _, post_my_q_nbs = _queen_surround_counts(s1)
+    if post_my_q_nbs >= 4:
+        return True
+    if pre_my_q_nbs == 3 and post_my_q_nbs >= 3:
+        # Check if our Queen can be Pillbug/Mosquito-warped by opponent in s1.
+        my_q_coord = s1.queen_coords[me]
+        if my_q_coord is not None:
+            for opp_act in s1.legal_actions():
+                if opp_act.source == my_q_coord:
+                    return True
+    return False
+
+
+def _invalidates_killer_reply(
+    state: GameState,
+    action: Action,
+    killer_reply: Action | None,
+) -> bool:
+    """Heuristic check for whether ``action`` directly interferes with ``killer_reply``."""
+    if killer_reply is None:
+        return False
+    if killer_reply.target is not None and action.target == killer_reply.target:
+        return True
+    if killer_reply.source is not None:
+        if action.source == killer_reply.source:
+            return True
+        ks_node = state.graph.nodes.get(killer_reply.source)
+        if ks_node is not None and action.target is not None:
+            if any(nb is not None and nb.coord == action.target for nb in ks_node.neighbors):
+                return True
+    return False
+
+
 def _check_opponent_mate_in_2(
     state: GameState,
     action: Action,
@@ -277,57 +389,161 @@ def _check_opponent_mate_in_2(
     *,
     deadline: float,
     killer_reply: Action | None = None,
-) -> tuple[str, Action | None]:
-    """Check whether ``action`` allows opponent Mate-in-2.
+    complete: bool = True,
+) -> Mate2CheckResult:
+    """Verify whether ``action`` allows opponent Mate-in-2.
 
-    Returns ``(status, refutation)`` where ``status`` is one of:
-    - ``"proven_loss"``: opponent has a forcing reply ``refutation`` leading to Mate-in-2.
-    - ``"verified_safe"``: every forcing opponent reply was checked and survived.
-    - ``"timeout"``: ``deadline`` expired before all forcing replies could be checked.
+    Uses ``_forcing_attack_actions`` strictly for move ordering (after ``killer_reply``),
+    followed by every remaining legal opponent reply when ``complete=True``.
+    Reserves ``VERIFIED_SAFE`` for completed checks or independently justified shortcuts.
     """
+    t0 = time.perf_counter()
+
+    def _elapsed_ms() -> float:
+        return (time.perf_counter() - t0) * 1000.0
+
     s1 = state.clone()
     s1.apply_action(action, validate=False)
     if s1.is_terminal:
-        if _is_win_for(s1.result(), me.opponent):
-            return "proven_loss", action
-        return "verified_safe", None
+        res1 = s1.result()
+        if _is_win_for(res1, me.opponent):
+            return Mate2CheckResult(
+                status=PROVEN_LOSS,
+                refutation=action,
+                elapsed_ms=_elapsed_ms(),
+            )
+        return Mate2CheckResult(
+            status=VERIFIED_SAFE,
+            elapsed_ms=_elapsed_ms(),
+            terminal_draw=(res1 is GameResult.DRAW),
+        )
 
-    # Opponent is to move in s1; check our Queen's surround count.
-    opp_q_nbs, my_q_nbs = _queen_surround_counts(s1)
-    del opp_q_nbs
-    if my_q_nbs < 4:
-        return "verified_safe", None
+    opp_legal = s1.legal_actions()
+    total_replies = len(opp_legal)
+    if total_replies == 0:
+        return Mate2CheckResult(
+            status=VERIFIED_SAFE,
+            total_replies=0,
+            checked_replies=0,
+            elapsed_ms=_elapsed_ms(),
+        )
 
-    opp_forcing = _forcing_attack_actions(s1, s1.legal_actions(), me)
-    if killer_reply is not None and killer_reply in opp_forcing:
-        opp_forcing = [killer_reply] + [a for a in opp_forcing if a != killer_reply]
-    for opp_1 in opp_forcing:
+    # Opponent is to move in s1; _queen_surround_counts returns (opp_q_nbs, my_q_nbs).
+    _, my_q_nbs = _queen_surround_counts(s1)
+    my_q_coord = s1.queen_coords[me]
+    # Independently justified mathematical shortcut: if our Queen has <= 2 occupied neighbors
+    # and opponent cannot warp our Queen, 2 opponent plies can add at most +2 neighbors (<=4 < 6),
+    # unless our own Queen is still unplaced (my_q_coord is None -> cannot be surrounded).
+    if my_q_coord is None:
+        return Mate2CheckResult(
+            status=VERIFIED_SAFE,
+            total_replies=total_replies,
+            checked_replies=0,
+            elapsed_ms=_elapsed_ms(),
+        )
+    if my_q_nbs <= 2 and all(opp_act.source != my_q_coord for opp_act in opp_legal):
+        return Mate2CheckResult(
+            status=VERIFIED_SAFE,
+            total_replies=total_replies,
+            checked_replies=0,
+            elapsed_ms=_elapsed_ms(),
+        )
+
+    replies = _order_opponent_replies(
+        s1,
+        opp_legal,
+        me,
+        killer_reply=killer_reply,
+        complete=complete,
+    )
+
+    checked_replies = 0
+    defenses_examined = 0
+
+    for opp_1 in replies:
         if time.perf_counter() >= deadline:
-            return "timeout", None
+            return Mate2CheckResult(
+                status=TIMEOUT,
+                total_replies=total_replies,
+                checked_replies=checked_replies,
+                defenses_examined=defenses_examined,
+                elapsed_ms=_elapsed_ms(),
+            )
+        checked_replies += 1
         s2 = s1.clone()
         s2.apply_action(opp_1, validate=False)
         if s2.is_terminal:
-            if _is_win_for(s2.result(), me.opponent):
-                return "proven_loss", opp_1
+            res2 = s2.result()
+            if _is_win_for(res2, me.opponent):
+                return Mate2CheckResult(
+                    status=PROVEN_LOSS,
+                    refutation=opp_1,
+                    total_replies=total_replies,
+                    checked_replies=checked_replies,
+                    defenses_examined=defenses_examined,
+                    elapsed_ms=_elapsed_ms(),
+                )
+            # Terminal draw or win for `me` means opp_1 does not force a loss.
             continue
 
-        # Our turn in s2: if we have an immediate win or ANY reply that avoids opponent Mate-in-1,
-        # then opp_1 does NOT force Mate-in-2.
+        # Our turn in s2: if we have an immediate win or ANY legal defense that wins,
+        # draws, or prevents an immediate opponent win, opp_1 does NOT force Mate-in-2.
         s2_legal = s2.legal_actions()
+        if not s2_legal:
+            continue
         if _find_immediate_win(s2, s2_legal) is not None:
+            defenses_examined += 1
             continue
 
         has_defense = False
         for reply in s2_legal:
             if time.perf_counter() >= deadline:
-                return "timeout", None
-            if not _allows_opponent_mate_in_1(s2, reply, me):
+                return Mate2CheckResult(
+                    status=TIMEOUT,
+                    total_replies=total_replies,
+                    checked_replies=checked_replies,
+                    defenses_examined=defenses_examined,
+                    elapsed_ms=_elapsed_ms(),
+                )
+            defenses_examined += 1
+            m1_status = _check_opponent_mate_in_1(s2, reply, me, deadline=deadline)
+            if m1_status == TIMEOUT:
+                return Mate2CheckResult(
+                    status=TIMEOUT,
+                    total_replies=total_replies,
+                    checked_replies=checked_replies,
+                    defenses_examined=defenses_examined,
+                    elapsed_ms=_elapsed_ms(),
+                )
+            if m1_status == "safe":
                 has_defense = True
                 break
         if not has_defense:
-            return "proven_loss", opp_1
+            return Mate2CheckResult(
+                status=PROVEN_LOSS,
+                refutation=opp_1,
+                total_replies=total_replies,
+                checked_replies=checked_replies,
+                defenses_examined=defenses_examined,
+                elapsed_ms=_elapsed_ms(),
+            )
 
-    return "verified_safe", None
+    if checked_replies < total_replies:
+        return Mate2CheckResult(
+            status=INCOMPLETE,
+            total_replies=total_replies,
+            checked_replies=checked_replies,
+            defenses_examined=defenses_examined,
+            elapsed_ms=_elapsed_ms(),
+        )
+
+    return Mate2CheckResult(
+        status=VERIFIED_SAFE,
+        total_replies=total_replies,
+        checked_replies=checked_replies,
+        defenses_examined=defenses_examined,
+        elapsed_ms=_elapsed_ms(),
+    )
 
 
 def _allows_opponent_mate_in_2(
@@ -337,9 +553,9 @@ def _allows_opponent_mate_in_2(
     *,
     deadline: float,
 ) -> Action | None:
-    """Return an opponent forcing reply ``opp_1`` that forces Mate-in-2 against ``me``, or ``None``."""
-    status, refutation = _check_opponent_mate_in_2(state, action, me, deadline=deadline)
-    return refutation if status == "proven_loss" else None
+    """Compatibility helper returning a refuting opponent reply if proven losing, else ``None``."""
+    res = _check_opponent_mate_in_2(state, action, me, deadline=deadline)
+    return res.refutation if res.status == PROVEN_LOSS else None
 
 
 def resolve_device(device: str | torch.device = "auto") -> torch.device:
@@ -399,6 +615,7 @@ class MoveStats:
     q_value: float
     top_moves: list[tuple[str, float, int, float]]
     shortcut: str | None = None
+    decision_trace: dict[str, Any] | None = None
 
 
 class MoveEngine(Protocol):
@@ -1097,7 +1314,7 @@ class AlphaHiveEngine:
         # 3. Subtree reuse from our previous turn in this game (if opponent played an expected move).
         root = self._pop_reused_root(game_id, state, last_opponent_action)
 
-        # 4. Compute phase + endgame-aware wall-clock budget and run MCTS.
+        # 4. Compute unified phase + endgame-aware wall-clock budget and reserve verification time.
         time_budget_s = self.compute_time_budget_s(
             time_left_s=time_left_s,
             increment_s=increment_s,
@@ -1105,6 +1322,21 @@ class AlphaHiveEngine:
             ply=state.ply,
             max_queen_surround=max_q_nbs,
             max_time_override_s=max_time_override_s,
+        )
+        if my_q_nbs >= 5 and safe_set is not None:
+            verify_reserve_frac = 0.50
+        elif my_q_nbs >= 5:
+            verify_reserve_frac = 0.40
+        elif my_q_nbs == 4:
+            verify_reserve_frac = 0.25
+        else:
+            verify_reserve_frac = 0.08
+
+        hard_deadline: float | None = (start + time_budget_s) if time_budget_s is not None else None
+        mcts_budget_s: float | None = (
+            max(0.20, time_budget_s * (1.0 - verify_reserve_frac))
+            if time_budget_s is not None
+            else None
         )
 
         # If safe_set filtered out blunders, zero their priors on root (keeping all legal_actions
@@ -1124,7 +1356,8 @@ class AlphaHiveEngine:
                     child.prior = 0.0
                     child.raw_prior = 0.0
 
-        if time_budget_s is None:
+        mcts_t0 = time.perf_counter()
+        if mcts_budget_s is None:
             target_sims = max(self.sims, (root.visit_count if root is not None else 0) + 1)
             action, policy_pi, root = self.mcts.search(
                 state,
@@ -1134,7 +1367,7 @@ class AlphaHiveEngine:
                 add_dirichlet_noise=False,
             )
         else:
-            deadline = start + time_budget_s
+            mcts_deadline = start + mcts_budget_s
             start_visits = root.visit_count if root is not None else 0
             chunk_sims = max(_CHUNK_SIMS, self.eval_batch_size * 4)
             target = max(self.min_sims, start_visits + chunk_sims)
@@ -1148,26 +1381,30 @@ class AlphaHiveEngine:
                 )
                 now = time.perf_counter()
                 elapsed = now - start
-                if len(root.children) <= 1 or root.visit_count >= self.max_sims or now >= deadline:
+                if len(root.children) <= 1 or root.visit_count >= self.max_sims or now >= mcts_deadline:
                     break
 
-                # Early stop if a single move has an insurmountable lead after >=50% budget spent.
-                if elapsed >= time_budget_s * 0.5 and len(root.children) >= 2:
+                # Early stop if a single move has an insurmountable lead after >=50% MCTS budget spent.
+                if elapsed >= mcts_budget_s * 0.5 and len(root.children) >= 2:
                     counts = sorted(
                         (child.visit_count for child in root.children.values()),
                         reverse=True,
                     )
                     new_visits = max(1, root.visit_count - start_visits)
                     sec_per_sim = elapsed / new_visits
-                    rem_sims = int(max(0.0, deadline - now) / max(1e-4, sec_per_sim))
+                    rem_sims = int(max(0.0, mcts_deadline - now) / max(1e-4, sec_per_sim))
                     if counts[0] >= 0.85 * root.visit_count and (counts[0] - counts[1]) > rem_sims:
                         break
 
                 target = root.visit_count + chunk_sims
+        mcts_elapsed_ms = (time.perf_counter() - mcts_t0) * 1000.0
 
         action = self._select_final_action(root, action, safe_set, ply=state.ply)
+        mcts_action = action
+        selected_source = "mcts"
 
         # 4b. Selective policy-pruned 2-ply Alpha-Beta verification on top-K MCTS moves (mid/endgame).
+        ab_t0 = time.perf_counter()
         if (
             self.use_ab_verify
             and state.ply >= max(4, self.opening_temp_plies)
@@ -1178,47 +1415,92 @@ class AlphaHiveEngine:
             ab_cap = min(self.ab_time_cap_s, 0.55) if (time_left_s is not None and time_left_s < 40.0) else self.ab_time_cap_s
             if max_time_override_s is not None:
                 ab_cap = min(ab_cap, max(0.15, max_time_override_s * 0.25))
-            action = self._ab_verify_candidates(
-                state,
-                root,
-                action,
-                safe_set,
-                time_cap_s=ab_cap,
-                game_id=game_id,
-            )
+            if hard_deadline is not None:
+                rem_after_mcts = max(0.0, hard_deadline - time.perf_counter())
+                # Keep at least 60% of remaining budget for Mate-in-2 verification when Queen is threatened.
+                ab_share = rem_after_mcts * 0.40 if my_q_nbs >= 4 else rem_after_mcts
+                ab_cap = min(ab_cap, ab_share)
+            if ab_cap >= 0.10:
+                action = self._ab_verify_candidates(
+                    state,
+                    root,
+                    action,
+                    safe_set,
+                    time_cap_s=ab_cap,
+                    game_id=game_id,
+                )
+        ab_elapsed_ms = (time.perf_counter() - ab_t0) * 1000.0
+        ab_action = action
+        if ab_action != mcts_action:
+            selected_source = "ab_verify"
 
-        # 5. Post-MCTS Avoid-Mate-in-2 verification when our Queen is threatened (>=4 neighbors).
-        if (
-            my_q_nbs >= 4
-            and len(root.children) > 1
+        # 5. Post-MCTS Avoid-Mate-in-2 verification when our Queen is threatened before or after move.
+        me = state.current_player
+        ranked_candidates = sorted(
+            (
+                (act, child)
+                for act, child in root.children.items()
+                if safe_set is None or act in safe_set
+            ),
+            key=lambda item: (item[1].visit_count, item[1].q_value, item[1].raw_prior),
+            reverse=True,
+        )
+        rank_by_action = {act: idx for idx, (act, _) in enumerate(ranked_candidates, 1)}
+
+        verify_t0 = time.perf_counter()
+        verify_trace: dict[str, Any] | None = None
+        needs_mate2_verify = (
+            len(root.children) > 1
             and (time_left_s is None or time_left_s >= 2.5)
-        ):
-            me = state.current_player
-            ranked_candidates = sorted(
-                (
-                    (act, child)
-                    for act, child in root.children.items()
-                    if safe_set is None or act in safe_set
-                ),
-                key=lambda item: (item[1].visit_count, item[1].q_value, item[1].raw_prior),
-                reverse=True,
-            )
-            rank_by_action = {act: idx for idx, (act, _) in enumerate(ranked_candidates, 1)}
-            mate2_cap = 0.45 if (time_left_s is not None and time_left_s < 20.0) else 0.90
-            if max_time_override_s is not None:
-                mate2_cap = min(mate2_cap, max(0.15, max_time_override_s * 0.25))
-            mate2_deadline = time.perf_counter() + mate2_cap
+            and _is_post_move_dangerous(state, action, me, my_q_nbs)
+        )
+        if needs_mate2_verify:
+            if hard_deadline is not None:
+                # Carry all unused MCTS + AB time into verification under one hard move deadline.
+                mate2_deadline = hard_deadline
+                if mate2_deadline - time.perf_counter() < 0.20 and (time_left_s is None or time_left_s >= 4.0):
+                    mate2_deadline = time.perf_counter() + 0.20
+            else:
+                mate2_cap = 0.45 if (time_left_s is not None and time_left_s < 20.0) else 0.90
+                if max_time_override_s is not None:
+                    mate2_cap = min(mate2_cap, max(0.15, max_time_override_s * 0.25))
+                mate2_deadline = time.perf_counter() + mate2_cap
 
             # Check our currently selected action first; if verified safe, skip defensive expansion.
-            first_status, first_ref = _check_opponent_mate_in_2(
+            first_res = _check_opponent_mate_in_2(
                 state, action, me, deadline=mate2_deadline
             )
-            if first_status == "proven_loss":
-                rejected: list[tuple[Action, Action | None]] = [(action, first_ref)]
+            checked = 1
+            timed_out = 1 if first_res.status in (TIMEOUT, INCOMPLETE) else 0
+            total_replies_checked = first_res.checked_replies
+            total_replies_seen = first_res.total_replies
+            total_defenses_examined = first_res.defenses_examined
+            first_ref = first_res.refutation
+            final_verify_status = first_res.status
+            total_candidates = len(ranked_candidates)
+
+            if first_res.status == PROVEN_LOSS:
+                proven_losses: list[tuple[Action, Action | None]] = [(action, first_ref)]
                 seen: set[Action] = {action}
                 candidate_queue: list[tuple[Action, str]] = []
 
-                # 1. Immediate Queen escapes / neighbor-vacating / Pillbug / killer-counter moves
+                # 1. Top-5 legal MCTS alternatives first, prioritizing those that invalidate first_ref.
+                top5_alts: list[Action] = []
+                for act, _ in ranked_candidates:
+                    if act not in seen:
+                        top5_alts.append(act)
+                    if len(top5_alts) >= 5:
+                        break
+                for act in top5_alts:
+                    if _invalidates_killer_reply(state, act, first_ref):
+                        candidate_queue.append((act, "mcts_top5_counter"))
+                        seen.add(act)
+                for act in top5_alts:
+                    if act not in seen:
+                        candidate_queue.append((act, "mcts_top5"))
+                        seen.add(act)
+
+                # 2. Queen escapes, Pillbug/Mosquito relocations, killer counters, pressure-relieving moves.
                 eligible_legal = [a for a in legal_actions if safe_set is None or a in safe_set]
                 tier0_escapes, other_defenses = _tactical_defensive_actions(
                     state, eligible_legal, me, killer_reply=first_ref
@@ -1228,97 +1510,126 @@ class AlphaHiveEngine:
                         candidate_queue.append((act, "tactical_escape"))
                         seen.add(act)
 
-                # 2. Remaining top-10 MCTS candidates
-                top10_added = 0
-                for act, _ in ranked_candidates:
-                    if act not in seen:
-                        candidate_queue.append((act, "mcts_top10"))
-                        seen.add(act)
-                        top10_added += 1
-                    if top10_added >= 9:
-                        break
-
-                # 3. Other tactical defensive moves (Pillbug/Mosquito warps, pins, counter-threats)
+                # 3. Other tactical defensive moves (opponent warps, pins, counter-threats).
                 for act in other_defenses:
                     if act not in seen:
                         candidate_queue.append((act, "tactical_defense"))
                         seen.add(act)
 
-                # 4. Any remaining ranked moves as fallback
+                # 4. Any remaining ranked moves as fallback.
                 for act, _ in ranked_candidates:
                     if act not in seen:
                         candidate_queue.append((act, "mcts_rest"))
                         seen.add(act)
 
+                total_candidates = len(candidate_queue) + 1
                 safe_pick: Action | None = None
                 safe_source = ""
-                timeout_fallback: Action | None = None
-                checked = 1
-                timed_out = 0
+                unverified_fallback: Action | None = None
+                unverified_source = ""
                 active_killer = first_ref
 
                 for cand, source in candidate_queue:
                     if time.perf_counter() >= mate2_deadline:
                         break
                     checked += 1
-                    status, refutation = _check_opponent_mate_in_2(
+                    res = _check_opponent_mate_in_2(
                         state, cand, me, deadline=mate2_deadline, killer_reply=active_killer
                     )
-                    if status == "verified_safe":
+                    total_replies_checked += res.checked_replies
+                    total_replies_seen += res.total_replies
+                    total_defenses_examined += res.defenses_examined
+                    if res.status == VERIFIED_SAFE:
                         safe_pick = cand
                         safe_source = source
+                        final_verify_status = VERIFIED_SAFE
                         break
-                    if status == "timeout":
+                    if res.status in (TIMEOUT, INCOMPLETE):
                         timed_out += 1
-                        if timeout_fallback is None:
-                            timeout_fallback = cand
+                        if unverified_fallback is None:
+                            unverified_fallback = cand
+                            unverified_source = source
                     else:
-                        rejected.append((cand, refutation))
-                        if refutation is not None:
-                            active_killer = refutation
+                        proven_losses.append((cand, res.refutation))
+                        if res.refutation is not None:
+                            active_killer = res.refutation
 
+                unchecked_count = max(0, total_candidates - checked)
                 if safe_pick is not None and safe_pick != action:
                     logger.info(
                         "Tactical [%s]: rejected %s (allows opponent Mate-in-2 via %s), "
-                        "switching to %s (source=%s, mcts_rank=%s, checked=%d/%d, timeouts=%d)",
+                        "switching to %s (source=%s, mcts_rank=%s, checked=%d/%d, replies=%d, timeouts=%d)",
                         game_id or "-",
-                        rejected[0][0],
-                        rejected[0][1],
+                        proven_losses[0][0],
+                        proven_losses[0][1],
                         safe_pick,
                         safe_source,
                         rank_by_action.get(safe_pick, "?"),
                         checked,
-                        len(candidate_queue) + 1,
+                        total_candidates,
+                        total_replies_checked,
                         timed_out,
                     )
                     action = safe_pick
-                elif timeout_fallback is not None and timeout_fallback != action:
+                    selected_source = safe_source
+                elif unverified_fallback is not None and unverified_fallback != action:
+                    final_verify_status = TIMEOUT
                     logger.info(
                         "Tactical [%s]: rejected %s (allows opponent Mate-in-2 via %s), "
-                        "switching to unverified fallback %s (checked=%d, timeouts=%d)",
+                        "switching to unverified fallback %s (source=%s, mcts_rank=%s, checked=%d/%d, timeouts=%d)",
                         game_id or "-",
-                        rejected[0][0],
-                        rejected[0][1],
-                        timeout_fallback,
+                        proven_losses[0][0],
+                        proven_losses[0][1],
+                        unverified_fallback,
+                        unverified_source,
+                        rank_by_action.get(unverified_fallback, "?"),
                         checked,
+                        total_candidates,
                         timed_out,
                     )
-                    action = timeout_fallback
-                else:
+                    action = unverified_fallback
+                    selected_source = "unverified_fallback"
+                elif unchecked_count == 0 and timed_out == 0:
+                    final_verify_status = PROVEN_LOSS
                     logger.info(
-                        "Tactical [%s]: all %d checked candidates allow opponent Mate-in-2 "
-                        "(timeouts=%d, keeping %s)",
+                        "Tactical [%s]: all %d/%d candidates proven to allow opponent Mate-in-2 "
+                        "(timeouts=0, keeping %s)",
                         game_id or "-",
-                        len(rejected),
+                        len(proven_losses),
+                        total_candidates,
+                        action,
+                    )
+                else:
+                    final_verify_status = INCOMPLETE
+                    logger.info(
+                        "Tactical [%s]: %d/%d checked candidates proven to allow opponent Mate-in-2 "
+                        "(%d unchecked, timeouts=%d, keeping %s)",
+                        game_id or "-",
+                        len(proven_losses),
+                        checked,
+                        unchecked_count,
                         timed_out,
                         action,
                     )
+
+            verify_trace = {
+                "status": final_verify_status,
+                "first_refutation": str(first_ref) if first_ref is not None else None,
+                "candidates_checked": checked,
+                "candidates_total": total_candidates,
+                "replies_checked": total_replies_checked,
+                "replies_total": total_replies_seen,
+                "defenses_examined": total_defenses_examined,
+                "timeouts": timed_out,
+                "elapsed_ms": round((time.perf_counter() - verify_t0) * 1000.0, 2),
+            }
+        verify_elapsed_ms = (time.perf_counter() - verify_t0) * 1000.0
+        verified_action = action
 
         # 6. Avoid accidental 3-fold repetition draw when we believe we are winning.
         chosen_node = root.children.get(action)
         chosen_q = float(chosen_node.q_value) if chosen_node is not None else 0.0
         if chosen_q > 0.10 and _causes_repetition_draw(state, action) and len(root.children) > 1:
-            me = state.current_player
             ranked_alt = sorted(
                 (
                     (act, child)
@@ -1328,16 +1639,19 @@ class AlphaHiveEngine:
                 key=lambda item: (item[1].visit_count, item[1].q_value),
                 reverse=True,
             )
-            rep_deadline = time.perf_counter() + 0.20
+            rep_deadline = time.perf_counter() + 0.25
             for alt_act, alt_child in ranked_alt[:10]:
                 if alt_child.q_value <= 0.0:
                     continue
                 if _causes_repetition_draw(state, alt_act):
                     continue
-                if my_q_nbs >= 4 and _allows_opponent_mate_in_2(
-                    state, alt_act, me, deadline=rep_deadline
-                ) is not None:
-                    continue
+                if _is_post_move_dangerous(state, alt_act, me, my_q_nbs):
+                    rep_res = _check_opponent_mate_in_2(
+                        state, alt_act, me, deadline=rep_deadline
+                    )
+                    # Retain the guaranteed draw unless the alternative is verified safe.
+                    if rep_res.status != VERIFIED_SAFE:
+                        continue
                 logger.info(
                     "Tactical [%s]: avoided 3-fold repetition draw on winning move %s (Q=%+.3f), "
                     "switching to %s (Q=%+.3f)",
@@ -1348,9 +1662,26 @@ class AlphaHiveEngine:
                     alt_child.q_value,
                 )
                 action = alt_act
+                selected_source = "repetition_avoid"
                 break
 
         elapsed_s = time.perf_counter() - start
+        decision_trace: dict[str, Any] = {
+            "mcts_move": str(mcts_action),
+            "ab_move": str(ab_action),
+            "verified_move": str(verified_action),
+            "final_move": str(action),
+            "selected_rank": rank_by_action.get(action),
+            "selected_source": selected_source,
+            "budget_s": round(time_budget_s, 3) if time_budget_s is not None else None,
+            "mcts_elapsed_ms": round(mcts_elapsed_ms, 2),
+            "ab_elapsed_ms": round(ab_elapsed_ms, 2),
+            "verify_elapsed_ms": round(verify_elapsed_ms, 2),
+            "total_elapsed_ms": round(elapsed_s * 1000.0, 2),
+            "time_left_s": round(time_left_s, 2) if time_left_s is not None else None,
+        }
+        if verify_trace is not None:
+            decision_trace["verification"] = verify_trace
 
         # Cache chosen child subtree for next turn in this game.
         self._cache_subtree(game_id, state.ply + 2, root.children.get(action))
@@ -1384,5 +1715,6 @@ class AlphaHiveEngine:
             elapsed_s=elapsed_s,
             q_value=q_value,
             top_moves=top_moves,
+            decision_trace=decision_trace,
         )
         return action, stats

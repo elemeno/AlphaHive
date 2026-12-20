@@ -37,6 +37,7 @@ class ChallengePolicy:
         active_games: int,
         realtime_paused: bool,
         config: BotConfig,
+        opponent_game_counts: dict[str, int] | None = None,
     ) -> bool:
         """Return True iff the bot should accept *challenge* under *config*."""
         challenger = challenge.get("challenger")
@@ -101,6 +102,12 @@ class ChallengePolicy:
             if not isinstance(username, str) or username.lower() not in allowed:
                 return False
 
+        if config.max_games_per_opponent is not None and opponent_game_counts is not None:
+            username = challenger.get("username") if isinstance(challenger, dict) else None
+            if isinstance(username, str) and username:
+                if opponent_game_counts.get(username.lower(), 0) >= config.max_games_per_opponent:
+                    return False
+
         if config.min_opponent_rating is not None or config.max_opponent_rating is not None:
             raw_rating = (
                 challenger.get("rating")
@@ -109,9 +116,10 @@ class ChallengePolicy:
             )
             if raw_rating is None:
                 raw_rating = challenge.get("challenger_rating")
-            # hivegame.com omits challenger ratings from public Challenge payloads;
-            # only enforce rating bounds when a rating is actually provided.
-            if raw_rating is not None:
+            if raw_rating is None:
+                if config.missing_rating_policy == "reject":
+                    return False
+            else:
                 opp_rating = float(raw_rating)
                 if config.min_opponent_rating is not None and opp_rating < config.min_opponent_rating:
                     return False
@@ -208,6 +216,7 @@ class BotRunner:
         self._not_started_timers: dict[str, asyncio.Task[None]] = {}
         self._did_connect = False
         self._completed_game_ids: set[str] = set()
+        self._completed_by_opponent: dict[str, int] = {}
         self._stop_event: asyncio.Event | None = None
         self._game_log = GameLogRecorder(config.game_log_path)
 
@@ -515,7 +524,13 @@ class BotRunner:
             )
             result_label = parsed.bot_result(self._my_uid)
             if result_label in ("win", "loss", "draw"):
-                self._completed_game_ids.add(parsed.game_id)
+                if parsed.game_id not in self._completed_game_ids:
+                    self._completed_game_ids.add(parsed.game_id)
+                    opp_name = parsed.opponent_username(self._my_uid).lower()
+                    if opp_name:
+                        self._completed_by_opponent[opp_name] = (
+                            self._completed_by_opponent.get(opp_name, 0) + 1
+                        )
                 if self.config.max_games is not None and self.config.max_games > 0:
                     logger.info(
                         "Completed game %s (%s) — %d/%d completed games",
@@ -751,6 +766,16 @@ class BotRunner:
         total_committed = len(self._completed_game_ids) + active + len(self._accepted_challenges)
         return total_committed >= self.config.max_games
 
+    def _opponent_game_counts(self) -> dict[str, int]:
+        counts = dict(self._completed_by_opponent)
+        if self._session_mgr is not None and self._my_uid is not None:
+            for active in self._session_mgr.active_games.values():
+                if not active.finished:
+                    opp_name = active.opponent_username(self._my_uid).lower()
+                    if opp_name:
+                        counts[opp_name] = counts.get(opp_name, 0) + 1
+        return counts
+
     async def _maybe_accept_challenge(self, bot: Any, challenge: dict[str, Any]) -> None:
         if self._my_uid is None or self._session_mgr is None:
             return
@@ -760,12 +785,14 @@ class BotRunner:
         if cid is None or cid in self._accepted_challenges:
             return
 
+        opp_counts = self._opponent_game_counts()
         if ChallengePolicy.should_accept(
             challenge,
             my_uid=self._my_uid,
             active_games=self._session_mgr.active_game_count() + len(self._accepted_challenges),
             realtime_paused=self._realtime_paused,
             config=self.config,
+            opponent_game_counts=opp_counts,
         ):
             self._accepted_challenges.add(cid)
             challenger = challenge.get("challenger") or {}
@@ -774,14 +801,27 @@ class BotRunner:
                 if isinstance(challenger, dict)
                 else "unknown"
             )
+            raw_rating = (
+                challenger.get("rating") if isinstance(challenger, dict) else None
+            )
+            if raw_rating is None:
+                raw_rating = challenge.get("challenger_rating")
+            rating_reason = (
+                f"rating={raw_rating}"
+                if raw_rating is not None
+                else f"rating=missing(policy={self.config.missing_rating_policy})"
+            )
+            opp_prior = opp_counts.get(challenger_name.lower(), 0)
             logger.info(
-                "Accepting %s challenge %s from %s (%s, %s, rated=%s)",
+                "Accepting %s challenge %s from %s (%s, %s, rated=%s, %s, opp_games=%d)",
                 challenge.get("visibility"),
                 cid,
                 challenger_name,
                 challenge.get("game_type"),
                 challenge.get("time_mode"),
                 challenge.get("rated"),
+                rating_reason,
+                opp_prior,
             )
             await bot.accept_challenge(cid)
 
