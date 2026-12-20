@@ -108,8 +108,8 @@ class BotConfig:
     secure: bool = True
     sims: int = 100
     min_sims: int = 25
-    max_sims: int = 4000
-    max_move_time_s: float = 20.0
+    max_sims: int = 12000
+    max_move_time_s: float = 35.0
     c_puct: float = 1.5
     device: str = "auto"
     eval_batch_size: int | None = None

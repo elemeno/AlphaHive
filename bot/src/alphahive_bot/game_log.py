@@ -37,11 +37,13 @@ class GameLogRecorder:
         turn: int,
         move: str,
         stats: MoveStats,
+        my_time_left_s: float | None = None,
+        opp_time_left_s: float | None = None,
     ) -> None:
         """Buffer one bot move and its MCTS evaluation for ``game_id``."""
         if self.log_path is None:
             return
-        entry = {
+        entry: dict[str, Any] = {
             "turn": int(turn),
             "move": move,
             "q_value": round(float(stats.q_value), 6),
@@ -57,6 +59,12 @@ class GameLogRecorder:
                 for label, prob, visits, q in stats.top_moves
             ],
         }
+        if stats.shortcut is not None:
+            entry["shortcut"] = stats.shortcut
+        if my_time_left_s is not None:
+            entry["my_time_left_s"] = round(float(my_time_left_s), 2)
+        if opp_time_left_s is not None:
+            entry["opp_time_left_s"] = round(float(opp_time_left_s), 2)
         moves = self._moves_by_game.setdefault(game_id, [])
         # Replace if the same turn was somehow re-evaluated (e.g. after Err.Game retry).
         if moves and moves[-1]["turn"] == turn:
@@ -71,6 +79,8 @@ class GameLogRecorder:
         my_uid: str,
         my_username: str,
         model_path: Path,
+        model_iteration: int | None = None,
+        model_sha256: str | None = None,
     ) -> dict[str, Any] | None:
         """Append a finished game record to ``self.log_path`` (deduplicated by ``game_id``)."""
         if self.log_path is None or not game.finished:
@@ -94,6 +104,8 @@ class GameLogRecorder:
             "time_base": game.time_base,
             "time_increment": game.time_increment,
             "model_path": str(model_path),
+            "model_iteration": model_iteration,
+            "model_sha256": model_sha256,
             "bot_uid": my_uid,
             "bot_username": my_username,
             "bot_color": game.my_color(my_uid),

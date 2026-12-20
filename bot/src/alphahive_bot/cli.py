@@ -79,14 +79,14 @@ def build_parser() -> argparse.ArgumentParser:
     engine_group.add_argument(
         "--max-sims",
         type=int,
-        default=4000,
-        help="Maximum MCTS simulations under clock management (default: 4000).",
+        default=12000,
+        help="Maximum MCTS simulations under clock management (default: 12000).",
     )
     engine_group.add_argument(
         "--max-move-time",
         type=float,
-        default=20.0,
-        help="Maximum wall-clock seconds to think on a single RealTime move (default: 20.0).",
+        default=35.0,
+        help="Maximum wall-clock seconds to think on a single RealTime move (default: 35.0).",
     )
     engine_group.add_argument(
         "--c-puct",

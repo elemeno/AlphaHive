@@ -109,8 +109,8 @@ def test_bot_config_defaults(tmp_path: Path) -> None:
     assert cfg.secure is True
     assert cfg.sims == 100
     assert cfg.min_sims == 25
-    assert cfg.max_sims == 4000
-    assert cfg.max_move_time_s == 20.0
+    assert cfg.max_sims == 12000
+    assert cfg.max_move_time_s == 35.0
     assert cfg.game_types == ("Base", "MLP")
     assert cfg.accept_direct is True
     assert cfg.accept_public is False

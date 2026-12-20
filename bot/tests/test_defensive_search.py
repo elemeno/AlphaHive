@@ -97,3 +97,75 @@ def test_defensive_search_survives_verified_dec19_cases(case: dict) -> None:
         state, chosen, me, deadline=time.perf_counter() + 5.0
     )
     assert status == "verified_safe", f"{case['game_id']}: chose {chosen}, status={status}, ref={refutation}"
+
+
+def test_checkpoint_provenance_and_game_log_metadata(tmp_path: Path) -> None:
+    import torch
+
+    from alphahive.nn.model import GNNConfig, HiveGNN
+    from alphahive_bot.game_log import GameLogRecorder
+    from alphahive_bot.game_session import parse_game_payload
+    from alphahive_bot.model_engine import MoveStats, load_model_checkpoint
+
+    ckpt = tmp_path / "m.pt"
+    model = HiveGNN(GNNConfig(hidden_dim=16, num_layers=1))
+    torch.save(
+        {
+            "gnn_config": {
+                "hidden_dim": 16,
+                "num_layers": 1,
+                "dropout": 0.0,
+                "use_global_attention": False,
+                "num_heads": 4,
+            },
+            "model_state_dict": model.state_dict(),
+            "iteration": 42,
+        },
+        ckpt,
+    )
+    _m, meta, _dev = load_model_checkpoint(ckpt, device="cpu")
+    assert meta["iteration"] == 42
+    assert isinstance(meta["model_sha256"], str) and len(meta["model_sha256"]) == 12
+
+    log_path = tmp_path / "games.jsonl"
+    rec = GameLogRecorder(log_path)
+    stats = MoveStats(
+        action=Action.pass_turn(),
+        simulations=1,
+        elapsed_s=0.01,
+        q_value=-0.42,
+        top_moves=[("pass", 1.0, 1, -0.42)],
+        shortcut="only_safe_mate1",
+    )
+    rec.record_bot_move("g1", turn=10, move="pass", stats=stats, my_time_left_s=123.4, opp_time_left_s=98.7)
+    parsed = parse_game_payload(
+        {
+            "id": "g1",
+            "game_id": "g1",
+            "game_type": "MLP",
+            "rated": True,
+            "time_mode": "RealTime",
+            "time_base": 300,
+            "time_increment": 3,
+            "white_player": {"uid": "u1", "username": "AlphaHive"},
+            "black_player": {"uid": "u2", "username": "Opp"},
+            "game_status": {"Finished": {"Winner": "White"}},
+            "finished": True,
+            "conclusion": "Board",
+            "history": [],
+        }
+    )
+    saved = rec.record_finished_game(
+        parsed,
+        my_uid="u1",
+        my_username="AlphaHive",
+        model_path=ckpt,
+        model_iteration=meta["iteration"],
+        model_sha256=meta["model_sha256"],
+    )
+    assert saved is not None
+    assert saved["model_iteration"] == 42
+    assert saved["model_sha256"] == meta["model_sha256"]
+    assert saved["bot_moves"][0]["shortcut"] == "only_safe_mate1"
+    assert saved["bot_moves"][0]["my_time_left_s"] == 123.4
+    assert saved["bot_moves"][0]["opp_time_left_s"] == 98.7

@@ -6,6 +6,7 @@ Intentionally imports only from ``alphahive.core.*``, ``alphahive.mcts.*``,
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import time
@@ -28,7 +29,7 @@ _DEFAULT_SEC_PER_SIM = 0.015
 _EMA_ALPHA = 0.25
 _CHUNK_SIMS = 25
 _SAFETY_RESERVE_S = 5.0
-_DEFAULT_MAX_MOVE_TIME_S = 20.0
+_DEFAULT_MAX_MOVE_TIME_S = 35.0
 _MAX_CACHED_TREES = 16
 
 
@@ -384,6 +385,7 @@ def load_model_checkpoint(
         for k, v in payload.items()
         if k not in ("model_state_dict", "optimizer_state_dict")
     }
+    metadata["model_sha256"] = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()[:12]
     return model, metadata, dev
 
 
@@ -396,6 +398,7 @@ class MoveStats:
     elapsed_s: float
     q_value: float
     top_moves: list[tuple[str, float, int, float]]
+    shortcut: str | None = None
 
 
 class MoveEngine(Protocol):
@@ -420,7 +423,7 @@ class AlphaHiveEngine:
         device: torch.device | str = "cpu",
         sims: int = 100,
         min_sims: int = 25,
-        max_sims: int = 4000,
+        max_sims: int = 12000,
         max_move_time_s: float = _DEFAULT_MAX_MOVE_TIME_S,
         c_puct: float = 1.5,
         use_clock_management: bool = True,
@@ -1020,6 +1023,7 @@ class AlphaHiveEngine:
                 elapsed_s=elapsed_s,
                 q_value=1.0,
                 top_moves=[(str(immediate_win), 1.0, 1, 1.0)],
+                shortcut="mate_in_1",
             )
 
         my_q_nbs, opp_q_nbs = _queen_surround_counts(state)
@@ -1051,13 +1055,16 @@ class AlphaHiveEngine:
                     )
                     if game_id:
                         self._cached_trees.pop(game_id, None)
+                    _, raw_val = self.evaluator.evaluate(state, [only_safe])
+                    q_est = float(raw_val)
                     elapsed_s = time.perf_counter() - start
                     return only_safe, MoveStats(
                         action=only_safe,
                         simulations=1,
                         elapsed_s=elapsed_s,
-                        q_value=0.0,
-                        top_moves=[(str(only_safe), 1.0, 1, 0.0)],
+                        q_value=q_est,
+                        top_moves=[(str(only_safe), 1.0, 1, q_est)],
+                        shortcut="only_safe_mate1",
                     )
 
         # 2b. Forced Mate-in-2 offensive shortcut when opponent's Queen has >=4 neighbors.
@@ -1080,6 +1087,7 @@ class AlphaHiveEngine:
                     elapsed_s=elapsed_s,
                     q_value=1.0,
                     top_moves=[(str(forced_mate2), 1.0, 1, 1.0)],
+                    shortcut="mate_in_2",
                 )
 
         # 3. Subtree reuse from our previous turn in this game (if opponent played an expected move).

@@ -482,11 +482,18 @@ class BotRunner:
         self._session_mgr.update_game(parsed)
         if parsed.finished and self._my_uid is not None:
             self._cancel_not_started_timer(parsed.game_id)
+            ckpt_meta = getattr(self.engine, "checkpoint_metadata", {}) or {}
+            raw_iter = ckpt_meta.get("iteration")
+            model_iteration = int(raw_iter) if isinstance(raw_iter, int) else None
+            raw_sha = ckpt_meta.get("model_sha256")
+            model_sha256 = str(raw_sha) if isinstance(raw_sha, str) else None
             self._game_log.record_finished_game(
                 parsed,
                 my_uid=self._my_uid,
                 my_username=self._my_username or "",
                 model_path=self.config.model_path,
+                model_iteration=model_iteration,
+                model_sha256=model_sha256,
             )
             result_label = parsed.bot_result(self._my_uid)
             if result_label in ("win", "loss", "draw"):
@@ -624,11 +631,20 @@ class BotRunner:
                 uhp_move, stats = await asyncio.to_thread(self._think, game)
             await bot.play(game.game_id, uhp_move, turn=game.turn)
             self._session_mgr.mark_submitted(game.game_id, game.turn)
+            my_color = game.my_color(self._my_uid or "")
+            my_tl = game.my_time_left_s(self._my_uid or "")
+            opp_tl = (
+                game.black_time_left_s
+                if my_color == "White"
+                else (game.white_time_left_s if my_color == "Black" else None)
+            )
             self._game_log.record_bot_move(
                 game.game_id,
                 turn=game.turn,
                 move=uhp_move,
                 stats=stats,
+                my_time_left_s=my_tl,
+                opp_time_left_s=opp_tl,
             )
             logger.info(
                 "Played %s in game %s (turn=%d, vs %s, sims=%d, %.2fs, Q=%+.3f)",
