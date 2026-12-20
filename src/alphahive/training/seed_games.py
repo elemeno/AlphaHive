@@ -148,8 +148,12 @@ def _choose_candidate_plies(
                     plies.add(p)
         return tuple(sorted(plies))
 
-    # 1. Plies right around the biggest Q-drop (if bot_moves were recorded)
-    moves = record.get("bot_moves") or []
+    # 1. Plies right around the biggest Q-drop and first sustained turning point (Q <= -0.3)
+    moves = [
+        m
+        for m in (record.get("bot_moves") or [])
+        if int(m.get("simulations", 2)) > 1 and not m.get("shortcut")
+    ]
     worst_drop = 0.0
     cliff_turn: int | None = None
     for prev, curr in zip(moves, moves[1:]):
@@ -164,8 +168,23 @@ def _choose_candidate_plies(
             if 4 <= p <= n - 2:
                 plies.add(p)
 
-    # 2. Always include positions 4, 6, 8, 10 plies before the end of the game
-    for back in (4, 6, 8, 10):
+    # First sustained turning point (where Q stays <= -0.3 to the end of the game):
+    # seed 2, 4, and 6 bot moves earlier so self-play drills the middlegame erosion window.
+    tp_idx: int | None = None
+    for idx in range(len(moves) - 1, -1, -1):
+        if float(moves[idx].get("q_value", 0.0)) <= -0.30:
+            tp_idx = idx
+        else:
+            break
+    if tp_idx is not None:
+        tp_turn = int(moves[tp_idx].get("turn", 0))
+        for back_bot_moves in (2, 4, 6):
+            p = tp_turn - 2 * back_bot_moves
+            if 4 <= p <= n - 2:
+                plies.add(p)
+
+    # 2. Pre-defeat endgame & middlegame offsets (4, 6, 10, 16, 24, 32 plies before finish)
+    for back in (4, 6, 10, 16, 24, 32):
         p = n - back
         if 4 <= p <= n - 2:
             plies.add(p)
