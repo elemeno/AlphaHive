@@ -17,7 +17,7 @@ from typing import Any, Protocol
 import torch
 
 from alphahive.core.state import GameState
-from alphahive.core.types import Action, Color, GameResult, PieceType
+from alphahive.core.types import Action, ActionType, Color, Coord, GameResult, PieceType
 from alphahive.mcts.search import MCTS, MCTSConfig, MCTSNode
 from alphahive.nn.evaluator import NeuralEvaluator, get_best_device
 from alphahive.nn.model import GNNConfig, HiveGNN, gnn_config_from_dict
@@ -192,34 +192,122 @@ def _find_forced_mate_in_2(
     return None
 
 
-def _allows_opponent_mate_in_2(
+def _tactical_defensive_actions(
+    state: GameState,
+    legal_actions: list[Action],
+    me: Color,
+    *,
+    killer_reply: Action | None = None,
+) -> tuple[list[Action], list[Action]]:
+    """Return ``(immediate_escapes, other_tactical_defenses)`` when ``me``'s Queen is threatened.
+
+    - ``immediate_escapes`` (Tier 0): Queen escapes, moves/warps vacating a hex adjacent
+      to ``me``'s Queen, Pillbug repositions/placements near Queen, and moves that directly
+      block ``killer_reply.target`` or pin ``killer_reply.source``.
+    - ``other_tactical_defenses`` (Tiers 1 & 2): Pillbug/Mosquito warps of opponent pieces,
+      followed by pins and counter-threats on opponent's Queen.
+    """
+    my_q_coord = state.queen_coords[me]
+    opp_q_coord = state.queen_coords[me.opponent]
+    my_q_neighbors: set[Coord] = set()
+    if my_q_coord is not None:
+        q_node = state.graph.nodes[my_q_coord]
+        my_q_neighbors = {nb.coord for nb in q_node.neighbors if nb is not None}
+
+    opp_q_neighbors: set[Coord] = set()
+    if opp_q_coord is not None:
+        oq_node = state.graph.nodes[opp_q_coord]
+        opp_q_neighbors = {nb.coord for nb in oq_node.neighbors if nb is not None}
+
+    killer_target = killer_reply.target if killer_reply is not None else None
+    killer_src_neighbors: set[Coord] = set()
+    if killer_reply is not None and killer_reply.source is not None:
+        ks_node = state.graph.nodes.get(killer_reply.source)
+        if ks_node is not None:
+            killer_src_neighbors = {nb.coord for nb in ks_node.neighbors if nb is not None}
+
+    opp_occupied: set[Coord] = set()
+    for coord in state.graph.occupied_coords:
+        node = state.graph.nodes[coord]
+        if node.top_color is me.opponent:
+            opp_occupied.add(coord)
+
+    # Precompute empty hexes adjacent to any opponent piece (for pinning / blocking).
+    adj_to_opp: set[Coord] = set()
+    for coord in opp_occupied:
+        node = state.graph.nodes[coord]
+        for nb in node.neighbors:
+            if nb is not None and not nb.is_occupied:
+                adj_to_opp.add(nb.coord)
+
+    tier0: list[Action] = []
+    tier1: list[Action] = []
+    tier2: list[Action] = []
+
+    for act in legal_actions:
+        if act.action_type is ActionType.MOVE and act.source is not None:
+            if act.source == my_q_coord or act.source in my_q_neighbors:
+                tier0.append(act)
+                continue
+            if act.source in opp_occupied:
+                tier1.append(act)
+                continue
+            src_node = state.graph.nodes[act.source]
+            if src_node.top_piece is not None and src_node.top_piece.piece_type is PieceType.PILLBUG:
+                tier0.append(act)
+                continue
+        if act.action_type is ActionType.PLACE and act.piece_type is PieceType.PILLBUG:
+            if act.target in my_q_neighbors:
+                tier0.append(act)
+                continue
+        if act.target is not None:
+            if act.target == killer_target or act.target in killer_src_neighbors:
+                tier0.append(act)
+                continue
+            if act.target in opp_q_neighbors or act.target in adj_to_opp:
+                tier2.append(act)
+    return tier0, tier1 + tier2
+
+
+def _check_opponent_mate_in_2(
     state: GameState,
     action: Action,
     me: Color,
     *,
     deadline: float,
-) -> Action | None:
-    """Return an opponent forcing reply ``opp_1`` that forces Mate-in-2 against ``me``, or ``None``."""
+    killer_reply: Action | None = None,
+) -> tuple[str, Action | None]:
+    """Check whether ``action`` allows opponent Mate-in-2.
+
+    Returns ``(status, refutation)`` where ``status`` is one of:
+    - ``"proven_loss"``: opponent has a forcing reply ``refutation`` leading to Mate-in-2.
+    - ``"verified_safe"``: every forcing opponent reply was checked and survived.
+    - ``"timeout"``: ``deadline`` expired before all forcing replies could be checked.
+    """
     s1 = state.clone()
     s1.apply_action(action, validate=False)
     if s1.is_terminal:
-        return action if _is_win_for(s1.result(), me.opponent) else None
+        if _is_win_for(s1.result(), me.opponent):
+            return "proven_loss", action
+        return "verified_safe", None
 
     # Opponent is to move in s1; check our Queen's surround count.
     opp_q_nbs, my_q_nbs = _queen_surround_counts(s1)
     del opp_q_nbs
     if my_q_nbs < 4:
-        return None
+        return "verified_safe", None
 
     opp_forcing = _forcing_attack_actions(s1, s1.legal_actions(), me)
+    if killer_reply is not None and killer_reply in opp_forcing:
+        opp_forcing = [killer_reply] + [a for a in opp_forcing if a != killer_reply]
     for opp_1 in opp_forcing:
         if time.perf_counter() >= deadline:
-            return None
+            return "timeout", None
         s2 = s1.clone()
         s2.apply_action(opp_1, validate=False)
         if s2.is_terminal:
             if _is_win_for(s2.result(), me.opponent):
-                return opp_1
+                return "proven_loss", opp_1
             continue
 
         # Our turn in s2: if we have an immediate win or ANY reply that avoids opponent Mate-in-1,
@@ -231,14 +319,26 @@ def _allows_opponent_mate_in_2(
         has_defense = False
         for reply in s2_legal:
             if time.perf_counter() >= deadline:
-                return None
+                return "timeout", None
             if not _allows_opponent_mate_in_1(s2, reply, me):
                 has_defense = True
                 break
         if not has_defense:
-            return opp_1
+            return "proven_loss", opp_1
 
-    return None
+    return "verified_safe", None
+
+
+def _allows_opponent_mate_in_2(
+    state: GameState,
+    action: Action,
+    me: Color,
+    *,
+    deadline: float,
+) -> Action | None:
+    """Return an opponent forcing reply ``opp_1`` that forces Mate-in-2 against ``me``, or ``None``."""
+    status, refutation = _check_opponent_mate_in_2(state, action, me, deadline=deadline)
+    return refutation if status == "proven_loss" else None
 
 
 def resolve_device(device: str | torch.device = "auto") -> torch.device:
@@ -1080,38 +1180,115 @@ class AlphaHiveEngine:
                     for act, child in root.children.items()
                     if safe_set is None or act in safe_set
                 ),
-                key=lambda item: (item[1].visit_count, item[1].q_value),
+                key=lambda item: (item[1].visit_count, item[1].q_value, item[1].raw_prior),
                 reverse=True,
             )
-            # Ensure our currently selected action is checked first.
-            ordered_acts = [action] + [act for act, _ in ranked_candidates if act != action]
-            mate2_deadline = time.perf_counter() + 0.35
-            rejected: list[tuple[Action, Action]] = []
-            safe_pick: Action | None = None
-            for cand in ordered_acts[:10]:
-                if time.perf_counter() >= mate2_deadline:
-                    break
-                refutation = _allows_opponent_mate_in_2(state, cand, me, deadline=mate2_deadline)
-                if refutation is None:
-                    safe_pick = cand
-                    break
-                rejected.append((cand, refutation))
+            rank_by_action = {act: idx for idx, (act, _) in enumerate(ranked_candidates, 1)}
+            mate2_cap = 0.45 if (time_left_s is not None and time_left_s < 20.0) else 0.90
+            mate2_deadline = time.perf_counter() + mate2_cap
 
-            if rejected:
+            # Check our currently selected action first; if verified safe, skip defensive expansion.
+            first_status, first_ref = _check_opponent_mate_in_2(
+                state, action, me, deadline=mate2_deadline
+            )
+            if first_status == "proven_loss":
+                rejected: list[tuple[Action, Action | None]] = [(action, first_ref)]
+                seen: set[Action] = {action}
+                candidate_queue: list[tuple[Action, str]] = []
+
+                # 1. Immediate Queen escapes / neighbor-vacating / Pillbug / killer-counter moves
+                eligible_legal = [a for a in legal_actions if safe_set is None or a in safe_set]
+                tier0_escapes, other_defenses = _tactical_defensive_actions(
+                    state, eligible_legal, me, killer_reply=first_ref
+                )
+                for act in tier0_escapes:
+                    if act not in seen:
+                        candidate_queue.append((act, "tactical_escape"))
+                        seen.add(act)
+
+                # 2. Remaining top-10 MCTS candidates
+                top10_added = 0
+                for act, _ in ranked_candidates:
+                    if act not in seen:
+                        candidate_queue.append((act, "mcts_top10"))
+                        seen.add(act)
+                        top10_added += 1
+                    if top10_added >= 9:
+                        break
+
+                # 3. Other tactical defensive moves (Pillbug/Mosquito warps, pins, counter-threats)
+                for act in other_defenses:
+                    if act not in seen:
+                        candidate_queue.append((act, "tactical_defense"))
+                        seen.add(act)
+
+                # 4. Any remaining ranked moves as fallback
+                for act, _ in ranked_candidates:
+                    if act not in seen:
+                        candidate_queue.append((act, "mcts_rest"))
+                        seen.add(act)
+
+                safe_pick: Action | None = None
+                safe_source = ""
+                timeout_fallback: Action | None = None
+                checked = 1
+                timed_out = 0
+                active_killer = first_ref
+
+                for cand, source in candidate_queue:
+                    if time.perf_counter() >= mate2_deadline:
+                        break
+                    checked += 1
+                    status, refutation = _check_opponent_mate_in_2(
+                        state, cand, me, deadline=mate2_deadline, killer_reply=active_killer
+                    )
+                    if status == "verified_safe":
+                        safe_pick = cand
+                        safe_source = source
+                        break
+                    if status == "timeout":
+                        timed_out += 1
+                        if timeout_fallback is None:
+                            timeout_fallback = cand
+                    else:
+                        rejected.append((cand, refutation))
+                        if refutation is not None:
+                            active_killer = refutation
+
                 if safe_pick is not None and safe_pick != action:
                     logger.info(
-                        "Tactical [%s]: rejected %s (allows opponent Mate-in-2 via %s), switching to %s",
+                        "Tactical [%s]: rejected %s (allows opponent Mate-in-2 via %s), "
+                        "switching to %s (source=%s, mcts_rank=%s, checked=%d/%d, timeouts=%d)",
                         game_id or "-",
                         rejected[0][0],
                         rejected[0][1],
                         safe_pick,
+                        safe_source,
+                        rank_by_action.get(safe_pick, "?"),
+                        checked,
+                        len(candidate_queue) + 1,
+                        timed_out,
                     )
                     action = safe_pick
-                elif safe_pick is None:
+                elif timeout_fallback is not None and timeout_fallback != action:
                     logger.info(
-                        "Tactical [%s]: all top %d candidates allow opponent Mate-in-2 (keeping %s)",
+                        "Tactical [%s]: rejected %s (allows opponent Mate-in-2 via %s), "
+                        "switching to unverified fallback %s (checked=%d, timeouts=%d)",
+                        game_id or "-",
+                        rejected[0][0],
+                        rejected[0][1],
+                        timeout_fallback,
+                        checked,
+                        timed_out,
+                    )
+                    action = timeout_fallback
+                else:
+                    logger.info(
+                        "Tactical [%s]: all %d checked candidates allow opponent Mate-in-2 "
+                        "(timeouts=%d, keeping %s)",
                         game_id or "-",
                         len(rejected),
+                        timed_out,
                         action,
                     )
 
