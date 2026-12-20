@@ -96,3 +96,35 @@ def test_load_and_evaluate_turning_point_samples(tmp_path: Path) -> None:
     assert -1.0 <= res.mean_pred_value <= 1.0
     assert res.value_mse >= 0.0
     assert 0.0 <= res.over_optimism_rate <= 1.0
+
+
+def test_queen_safety_auxiliary_head_trains_and_reloads(tmp_path: Path) -> None:
+    import numpy as np
+
+    from alphahive.core.state import GameState
+    from alphahive.core.types import Action, PieceType
+    from alphahive.nn.features import encode_actions, encode_state
+    from alphahive.training.buffer import TrainingSample
+    from alphahive.training.trainer import load_checkpoint, save_checkpoint, train_step
+
+    torch.manual_seed(0)
+    model = HiveGNN(GNNConfig(hidden_dim=16, num_layers=1, use_queen_safety_head=True))
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    st = GameState()
+    st.apply_action(Action.place(PieceType.QUEEN, (0, 0)))
+    st.apply_action(Action.place(PieceType.QUEEN, (1, 0)))
+    g = encode_state(st)
+    acts = st.legal_actions()
+    a = encode_actions(g, acts)
+    pi = np.full(len(acts), 1.0 / len(acts), dtype=np.float32)
+
+    stats = train_step(model, opt, [TrainingSample(g, a, pi, 1.0)], "cpu")
+    assert stats["loss"] > stats["policy_loss"] + stats["value_loss"]
+    assert model._last_queen_safety_logits is not None
+    assert model._last_queen_safety_logits.shape == (1, 4)
+
+    ckpt = tmp_path / "qs.pt"
+    save_checkpoint(ckpt, model, iteration=1)
+    loaded, _ = load_checkpoint(ckpt, device="cpu")
+    assert loaded.config.use_queen_safety_head is True

@@ -130,6 +130,8 @@ class BotConfig:
     min_time_base: int = 60
     max_time_base: int = 3600
     max_time_increment: int | None = None
+    min_opponent_rating: int | None = None
+    max_opponent_rating: int | None = None
     max_concurrent_games: int = 2
     max_games: int | None = None
     post_challenge: bool = False

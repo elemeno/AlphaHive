@@ -196,6 +196,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum RealTime increment in seconds to accept (default: no limit).",
     )
     match_group.add_argument(
+        "--min-opponent-rating",
+        type=int,
+        default=None,
+        help="Minimum challenger rating to accept and band_lower for posted challenges.",
+    )
+    match_group.add_argument(
+        "--max-opponent-rating",
+        type=int,
+        default=None,
+        help="Maximum challenger rating to accept and band_upper for posted challenges.",
+    )
+    match_group.add_argument(
         "--max-concurrent-games",
         type=int,
         default=2,
@@ -342,6 +354,8 @@ def _build_config(args: argparse.Namespace) -> BotConfig:
         min_time_base=args.min_time_base,
         max_time_base=args.max_time_base,
         max_time_increment=args.max_time_increment,
+        min_opponent_rating=args.min_opponent_rating,
+        max_opponent_rating=args.max_opponent_rating,
         max_concurrent_games=args.max_concurrent_games,
         max_games=args.max_games,
         post_challenge=args.post_challenge,

@@ -207,6 +207,11 @@ def main() -> None:
         action="store_true",
         help="Use 3-way Win/Draw/Loss cross-entropy value head (returns P(win)-P(loss) to MCTS)",
     )
+    parser.add_argument(
+        "--queen-safety-head",
+        action="store_true",
+        help="Enable auxiliary Queen-safety head (mobility, Queen escape, rescue, and counter-threat)",
+    )
     parser.add_argument("--arena-games", type=int, default=0, help="Arena games per iter (0=disabled)")
     parser.add_argument("--arena-sims", type=int, default=35, help="MCTS simulations per move in arena matches (default: 35)")
     parser.add_argument("--benchmark-every", type=int, default=5, help="Benchmark vs baselines every N iters (0=off)")
@@ -421,6 +426,7 @@ def main() -> None:
             use_global_attention=args.global_attention,
             num_heads=args.num_heads,
             use_wdl_value_head=args.wdl_value_head,
+            use_queen_safety_head=args.queen_safety_head,
         )
     )
     trainer = AlphaZeroTrainer(

@@ -237,6 +237,27 @@ def _compute_batch_losses(
     return policy_ce, policy_kl, value_loss, pw_sum
 
 
+def _queen_safety_targets(samples: list[TrainingSample], device: torch.device | str) -> torch.Tensor:
+    """Compute 4 auxiliary Queen-safety targets per sample from ``EncodedGraph`` + ``EncodedActions``."""
+    rows: list[list[float]] = []
+    for s in samples:
+        nf = s.encoded_graph.node_features
+        ea = s.encoded_actions
+        move_mask = ea.action_kind == 1
+        num_moves = int(move_mask.sum())
+        mobility = min(num_moves, 60) / 60.0
+
+        move_srcs = ea.src_node[move_mask]
+        can_escape = 1.0 if (num_moves > 0 and bool((nf[move_srcs, 14] > 0.5).any())) else 0.0
+        has_rescue = 1.0 if (num_moves > 0 and bool((nf[move_srcs, 19] > 0.5).any())) else 0.0
+
+        non_pass_mask = ea.action_kind != 2
+        dsts = ea.dst_node[non_pass_mask]
+        opp_threat = 1.0 if (dsts.size > 0 and bool((nf[dsts, 20] > 0.5).any())) else 0.0
+        rows.append([mobility, can_escape, has_rescue, opp_threat])
+    return torch.tensor(rows, dtype=torch.float32, device=device)
+
+
 def train_step(
     model: HiveGNN,
     optimizer: torch.optim.Optimizer,
@@ -244,6 +265,7 @@ def train_step(
     device: torch.device | str,
     *,
     value_loss_weight: float = 1.0,
+    queen_safety_loss_weight: float = 0.15,
     grad_clip_norm: float = 1.0,
     use_symmetry_augmentation: bool = False,
     rng: random.Random | None = None,
@@ -259,6 +281,11 @@ def train_step(
         rng=rng,
     )
     total_loss = policy_loss + value_loss_weight * value_loss
+    qs_logits = getattr(model, "_last_queen_safety_logits", None)
+    if model.config.use_queen_safety_head and qs_logits is not None and queen_safety_loss_weight > 0.0:
+        qs_targets = _queen_safety_targets(samples, device)
+        qs_loss = F.mse_loss(torch.sigmoid(qs_logits.float()), qs_targets)
+        total_loss = total_loss + queen_safety_loss_weight * qs_loss
 
     total_loss.backward()
     if grad_clip_norm > 0.0:

@@ -39,6 +39,7 @@ class GNNConfig:
     node_feat_dim: int = NODE_FEAT_DIM
     global_feat_dim: int = GLOBAL_FEAT_DIM
     use_wdl_value_head: bool = False
+    use_queen_safety_head: bool = False
 
 
 def gnn_config_from_dict(
@@ -62,6 +63,10 @@ def gnn_config_from_dict(
             d["use_wdl_value_head"] = int(state_dict["value_head.2.weight"].shape[0]) == 3
         else:
             d["use_wdl_value_head"] = False
+    if "use_queen_safety_head" not in d:
+        d["use_queen_safety_head"] = (
+            state_dict is not None and "queen_safety_head.0.weight" in state_dict
+        )
     return GNNConfig(**d)
 
 
@@ -283,6 +288,19 @@ class HiveGNN(nn.Module):
             nn.Linear(d, value_out_dim),
         )
 
+        # Optional Queen-safety auxiliary head -> 4 logits:
+        # [my_mobility_frac, my_q_can_escape, my_q_has_rescue, opp_q_under_attack]
+        self.queen_safety_head: nn.Sequential | None = (
+            nn.Sequential(
+                nn.Linear(d * 2, d // 2),
+                nn.SiLU(),
+                nn.Linear(d // 2, 4),
+            )
+            if self.config.use_queen_safety_head
+            else None
+        )
+        self._last_queen_safety_logits: torch.Tensor | None = None
+
         # Graph-Native Policy Heads
         self.place_head = nn.Sequential(
             nn.Linear(d * 2, d),
@@ -372,7 +390,11 @@ class HiveGNN(nn.Module):
             g_pool = g_pool * inv_counts
 
         # Value output in [-1, 1] (scalar head or P(win) - P(loss) from WDL logits)
-        raw_val = self.value_head(torch.cat([g, g_pool], dim=-1))
+        pooled_cat = torch.cat([g, g_pool], dim=-1)
+        raw_val = self.value_head(pooled_cat)
+        self._last_queen_safety_logits = (
+            self.queen_safety_head(pooled_cat) if self.queen_safety_head is not None else None
+        )
         wdl_logits: torch.Tensor | None = None
         if self.config.use_wdl_value_head:
             wdl_logits = raw_val

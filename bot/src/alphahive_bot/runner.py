@@ -100,6 +100,20 @@ class ChallengePolicy:
             if not isinstance(username, str) or username.lower() not in allowed:
                 return False
 
+        if config.min_opponent_rating is not None or config.max_opponent_rating is not None:
+            raw_rating = (
+                challenger.get("rating")
+                if isinstance(challenger, dict)
+                else None
+            )
+            if raw_rating is None:
+                return False
+            opp_rating = float(raw_rating)
+            if config.min_opponent_rating is not None and opp_rating < config.min_opponent_rating:
+                return False
+            if config.max_opponent_rating is not None and opp_rating > config.max_opponent_rating:
+                return False
+
         return True
 
     @staticmethod
@@ -139,8 +153,8 @@ class ChallengePolicy:
             "time_mode": time_mode,
             "time_base": time_base,
             "time_increment": time_increment,
-            "band_upper": None,
-            "band_lower": None,
+            "band_upper": config.max_opponent_rating,
+            "band_lower": config.min_opponent_rating,
         }
 
 

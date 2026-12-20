@@ -169,3 +169,40 @@ def test_checkpoint_provenance_and_game_log_metadata(tmp_path: Path) -> None:
     assert saved["bot_moves"][0]["shortcut"] == "only_safe_mate1"
     assert saved["bot_moves"][0]["my_time_left_s"] == 123.4
     assert saved["bot_moves"][0]["opp_time_left_s"] == 98.7
+
+
+def test_opponent_rating_band_filtering_and_open_challenge_payload(tmp_path: Path) -> None:
+    from alphahive_bot.config import BotConfig
+    from alphahive_bot.runner import ChallengePolicy
+
+    cfg = BotConfig(
+        model_path=tmp_path / "m.pt",
+        email="b@example.com",
+        password="pw",
+        game_types=("MLP",),
+        accept_public=True,
+        post_challenge=True,
+        challenge_game_type="MLP",
+        challenge_rated=True,
+        min_opponent_rating=1900,
+        max_opponent_rating=2250,
+    )
+    payload = ChallengePolicy.build_open_challenge_payload(cfg)
+    assert payload["band_lower"] == 1900
+    assert payload["band_upper"] == 2250
+
+    def _ch(rating: float | None) -> dict:
+        return {
+            "visibility": "Public",
+            "game_type": "MLP",
+            "rated": True,
+            "time_mode": "RealTime",
+            "time_base": 300,
+            "time_increment": 3,
+            "challenger": {"uid": "other", "username": "Peer", "rating": rating},
+        }
+
+    assert ChallengePolicy.should_accept(_ch(2050), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is True
+    assert ChallengePolicy.should_accept(_ch(1750), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
+    assert ChallengePolicy.should_accept(_ch(2500), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
+    assert ChallengePolicy.should_accept(_ch(None), my_uid="me", active_games=0, realtime_paused=False, config=cfg) is False
